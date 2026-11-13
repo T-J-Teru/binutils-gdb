@@ -585,6 +585,11 @@ namespace eval Dwarf {
     # otherwise false.
     variable _cu_is_fission
 
+    # The total lengths of each CU/TU unit as an associative array,
+    # keyed by the unit's label.  This is used by the .gdb_index
+    # generator (see 'gdb_index') to emit a correct CU length.
+    variable _cu_lengths
+
     # When assembling, this is used to stash the level in which any
     # code should be evaluated.
     variable _level
@@ -1807,6 +1812,7 @@ namespace eval Dwarf {
 	variable _cu_addr_size
 	variable _cu_offset_size
 	variable _cu_is_fission
+	variable _cu_lengths
 	variable _level
 
 	# Establish the defaults.
@@ -1868,6 +1874,9 @@ namespace eval Dwarf {
 	set _cu_label [_compute_label "cu${cu_num}_begin"]
 	set start_label [_compute_label "cu${cu_num}_start"]
 	set end_label [_compute_label "cu${cu_num}_end"]
+
+	# Record the length of this CU.
+	set _cu_lengths($_cu_label) "$end_label - $_cu_label"
 
 	if { $label != "" } {
 	    upvar $label my_label
@@ -1966,6 +1975,7 @@ namespace eval Dwarf {
 	variable _cu_addr_size
 	variable _cu_offset_size
 	variable _cu_is_fission
+	variable _cu_lengths
 	variable _level
 
 	# Establish the defaults.
@@ -2028,6 +2038,9 @@ namespace eval Dwarf {
 	set _cu_label [_compute_label "cu${cu_num}_begin"]
 	set start_label [_compute_label "cu${cu_num}_start"]
 	set end_label [_compute_label "cu${cu_num}_end"]
+
+	# Record the length of this TU.
+	set _cu_lengths($_cu_label) "$end_label - $_cu_label"
 
 	if { $label != "" } {
 	    upvar $label my_label
@@ -3766,6 +3779,379 @@ namespace eval Dwarf {
 
 	# Section end.
 	debug_names_end:
+    }
+
+    # Emit a .gdb_index section.
+    #
+    # OPTIONS is a list with an even number of elements containing
+    # option-name and option-value pairs.
+    # Current options are:
+    #   version N - the .gdb_index version number
+    #               (default 9)
+    #
+    # BODY is Tcl code that emits the parts which make up the body of
+    # the .gdb_index section.  It is evaluated in the caller's
+    # context.  The following commands are available for the BODY
+    # section:
+    #
+    #   cu <cu-label>
+    #     -- add a CU by its label.
+    #
+    #   name <name> <entries>
+    #     -- add symbol <name> with its CU vector to the constant pool:
+    #
+    #        The <entries> is a list of {<cu_ref> <kind> <scope>} tuples
+    #        where:
+    #
+    #          <cu_ref> is a CU label as passed to the 'cu' command;
+    #              this is used to calculate the index into the CU list
+    #              within the index.
+    #
+    #          <kind> is 'none', 'type', 'variable', 'function', or 'other'.
+    #
+    #          <scope> is 'global' or 'static'
+    #
+    #   main <language> <name>
+    #     -- add symbol <name> of <language> to the index as the entry point
+    #        symbol.
+    #
+    #        The <name> must be something declared with the 'name' command
+    #        above, and is used to compute the offset into the constant
+    #        pool's string table.
+    #
+    #        The <language> must be a valid DW_LANG_* constant.
+    #
+    # Example:
+    #   gdb_index {} {
+    #       cu cu_label
+    #       name "object" {{cu_label type global}}
+    #       name "object::method" {{cu_label function global}}
+    #       name "some_function" {{cu_label function global}}
+    #       main DW_LANG_C99 some_function
+    #   }
+    proc gdb_index { options body } {
+	global decimal
+	variable _cu_lengths
+
+	parse_options {
+	    { version 9 }
+	}
+
+	# A list of CU labels, these are the labels that are created when
+	# the CU itself is created.  See _gdb_index_cu for more details.
+	variable _gdb_index_cus
+	set _gdb_index_cus []
+
+	# A list of 2 entry lists.  Each sub-list has the form: {name
+	# entries}, where <name> is a string and <entries> is a list of CU
+	# descriptors.  See _gdb_index_name for more details.
+	variable _gdb_index_names
+	set _gdb_index_names []
+
+	# The value to encode as the main function language.  The
+	# default value 0 is what the .gdb_index uses to indicate no
+	# main language information is present.
+	variable _gdb_index_main_lang
+	set _gdb_index_main_lang 0
+
+	# The main function name.
+	variable _gdb_index_main_name
+	set _gdb_index_main_name ""
+
+	# The index into the constant pool's string table of the main name
+	# string.  This is calculated based on _gdb_index_main_name.
+	variable _gdb_index_main_name_idx
+	set _gdb_index_main_name_idx -1
+
+	# Compute the .gdb_index hash for NAME.  This must match
+	# mapped_index_string_hash (index version >= 5) from
+	# dwarf2/index-common.c.
+	proc _gdb_index_hash { name } {
+	    set r 0
+	    foreach c [split $name ""] {
+		scan $c %c code
+		if {$code >= 65 && $code <= 90} {
+		    set code [expr {$code + 32}]
+		}
+		set r [expr {($r * 67 + $code - 113) & 0xffffffff}]
+	    }
+	    return $r
+	}
+
+	# Pack a CU vector entry for .gdb_index.  Returns a uint32 with the
+	# CU index in bits 0-23, symbol kind in bits 28-30, and the
+	# static/global flag in bit 31.
+	proc _gdb_index_pack_entry { cu_index kind_str scope_str } {
+	    set kinds {none 0 type 1 variable 2 function 3 other 4}
+	    set kind_val [dict get $kinds $kind_str]
+	    set static_bit [expr {$scope_str eq "static" ? 1 : 0}]
+	    return [expr {($static_bit << 31) | ($kind_val << 28)
+			  | ($cu_index & 0xffffff)}]
+	}
+
+	# Create an entry in the CU list within the index.  LABEL is created
+	# when the CU itself is created (see the 'label' option for 'proc
+	# cu').
+	proc _gdb_index_cu { label } {
+	    variable _gdb_index_cus
+	    lappend _gdb_index_cus $label
+	}
+
+	# Resolve CU_REF to a CU index.  CU_REF is a CU label as passed to
+	# the 'cu' command.
+	proc _gdb_index_resolve_cu_ref { cu_ref } {
+	    variable _gdb_index_cus
+	    set cu_idx [lsearch $_gdb_index_cus $cu_ref]
+	    if { $cu_idx == -1 } {
+		error "gdb_index: unknown CU reference '$cu_ref'"
+	    }
+	    return $cu_idx
+	}
+
+	# Implement the 'name' command.  Record a string NAME into the
+	# constant pool's string table, and use ENTRIES_LIST to generate a
+	# CU vector in the constant pool's CU vectors table.
+	proc _gdb_index_name { name entries_list } {
+	    variable _gdb_index_names
+	    lappend _gdb_index_names [list $name $entries_list]
+	}
+
+	# Setup the LANGUAGE and NAME of the main function, as recorded in
+	# the .gdb_index shortcut table.  The LANGUAGE is a DW_LANG_*
+	# constant.
+	#
+	# The NAME is a string and must match a name passed to the 'name'
+	# command (_gdb_index_name), the offset of that name within the
+	# string table will then be calculated automatically.
+	proc _gdb_index_main { language name } {
+	    variable _gdb_index_main_lang
+	    variable _gdb_index_main_name
+	    variable _constants
+
+	    set _gdb_index_main_lang $_constants($language)
+	    set _gdb_index_main_name $name
+	}
+
+	with_override Dwarf::cu Dwarf::_gdb_index_cu {
+	with_override Dwarf::name Dwarf::_gdb_index_name {
+	with_override Dwarf::main Dwarf::_gdb_index_main {
+	    variable _level
+	    uplevel $_level $body
+	}}}
+
+	set num_names [llength $_gdb_index_names]
+
+	# Compute hash for each name and record the index of the main
+	# function if we find a matching name.
+	set name_idx 0
+	set hashes []
+	foreach entry $_gdb_index_names {
+	    lassign $entry name entries_list
+	    lappend hashes [_gdb_index_hash $name]
+	    if { $_gdb_index_main_lang != 0 \
+		     && $_gdb_index_main_name ne "" \
+		     && $_gdb_index_main_name eq $name } {
+		set _gdb_index_main_name_idx $name_idx
+	    }
+	    incr name_idx
+	}
+
+	# If we have a main function language recorded, but no index then
+	# something has gone wrong.  Maybe the string passed to
+	# _gdb_index_main didn't match any string passed to _gdb_index_name?
+	if { $_gdb_index_main_lang != 0 && $_gdb_index_main_name_idx == -1 } {
+	    error "failed to find main function '$_gdb_index_main_name'"
+	}
+
+	# If we have a main function defined, but the index version is less
+	# than 9, then this is a mistake, earlier index versions didn't
+	# record this information.
+	if { $_gdb_index_main_lang != 0 && $version < 9 } {
+	    error "index version $version doesn't include main function details"
+	}
+
+	# Determine hash table size: smallest power of 2 where occupancy is
+	# below 75%.  Minimum size is 2.
+	set table_size 2
+	while { 4 * $num_names >= 3 * $table_size } {
+	    set table_size [expr {$table_size * 2}]
+	}
+
+	# Assign names to hash table slots.  First create a dictionary to
+	# track which slots in the hash table are in use.
+	for {set i 0} {$i < $table_size} {incr i} {
+	    set slot_occupied($i) false
+	}
+
+	# Search for an unoccupied hash table slot.  The step algorithm is
+	# from the .gdb_index specification (see the manual for details).
+	set name_idx 0
+	foreach hash_val $hashes {
+	    set index [expr {$hash_val & ($table_size - 1)}]
+	    set step [expr {(($hash_val * 17) & ($table_size - 1)) | 1}]
+	    while { $slot_occupied($index) } {
+		set index [expr {($index + $step) & ($table_size - 1)}]
+	    }
+	    set slot_occupied($index) 1
+	    set slot_name_idx($index) $name_idx
+	    incr name_idx
+	}
+
+	# Create labels for each name's CU vector and string in the constant
+	# pool.
+	set cu_vec_labels []
+	set str_labels []
+	for {set i 0} {$i < $num_names} {incr i} {
+	    lappend cu_vec_labels [new_label "gdb_index_cu_vec"]
+	    lappend str_labels [new_label "gdb_index_str"]
+	}
+
+	# Emit the index section.
+	_section ".gdb_index"
+
+	declare_labels gdb_index_start gdb_index_cu_list \
+	    gdb_index_tu_list gdb_index_addr_table \
+	    gdb_index_symtab gdb_index_constant_pool
+
+	if { $version >= 9 } {
+	    declare_labels gdb_index_shortcut
+	}
+
+	# If the main function was given by symbol name, then
+	# _GDB_INDEX_MAIN_NAME_IDX currently holds the index of that name in
+	# the names list.  Now that the string labels and the constant pool
+	# label exist, translate it into the offset of the name's string
+	# within the constant pool, so the shortcut table emission below can
+	# use _GDB_INDEX_MAIN_NAME_IDX directly.
+	#
+	# After this we no longer need _GDB_INDEX_MAIN_NAME; unset it to
+	# avoid accidental uses below.
+	if { $_gdb_index_main_name ne "" } {
+	    set str_label [lindex $str_labels $_gdb_index_main_name_idx]
+	    set _gdb_index_main_name_idx "$str_label - $gdb_index_constant_pool"
+	}
+	unset _gdb_index_main_name
+
+	gdb_index_start:
+
+	# Header.
+	_op .4byte $version "Version"
+
+	# CU list offset.
+	_op .4byte "$gdb_index_cu_list - $gdb_index_start" "CU list offset"
+
+	# TU list offset.
+	_op .4byte "$gdb_index_tu_list - $gdb_index_start" "TU list offset"
+
+	# Address table offset.
+	_op .4byte "$gdb_index_addr_table - $gdb_index_start" \
+	    "Address table offset"
+
+	# Symbol table offset.
+	_op .4byte "$gdb_index_symtab - $gdb_index_start" \
+	    "Symbol table offset"
+
+	# Shortcut table offset (version 9+).
+	if { $version >= 9 } {
+	    _op .4byte "$gdb_index_shortcut - $gdb_index_start" \
+		"Shortcut table offset"
+	}
+
+	# Constant pool offset.
+	_op .4byte "$gdb_index_constant_pool - $gdb_index_start" \
+	    "Constant pool offset"
+
+	# CU list.
+	gdb_index_cu_list:
+	foreach cu $_gdb_index_cus {
+	    upvar $cu tmp
+	    _op_offset 8 $tmp "CU offset"
+	    # Record the CU's length into the index.  These lengths were
+	    # recorded when the CU was emitted.
+	    if { [info exists _cu_lengths($tmp)] } {
+		set cu_length $_cu_lengths($tmp)
+	    } else {
+		error "gdb_index: unknown length for CU '$cu'"
+	    }
+	    _op_offset 8 "$cu_length" "CU length"
+	}
+
+	# TU list.  This is always empty for now.
+	gdb_index_tu_list:
+
+	# Address table.  This is always empty for now.
+	gdb_index_addr_table:
+
+	# Symbol table.
+	gdb_index_symtab:
+	for {set i 0} {$i < $table_size} {incr i} {
+	    if {$slot_occupied($i)} {
+		set idx $slot_name_idx($i)
+		set str_label [lindex $str_labels $idx]
+		set vec_label [lindex $cu_vec_labels $idx]
+
+		# The offset of the name in the constant pool.
+		_op .4byte \
+		    "$str_label - $gdb_index_constant_pool" \
+		    "name offset"
+
+		# The offset of the CU vector in the constant pool.
+		_op .4byte \
+		    "$vec_label - $gdb_index_constant_pool" \
+		    "CU vector offset"
+	    } else {
+		# An empty slot in the symbol table.
+		_op .4byte 0 "empty slot"
+		_op .4byte 0 "empty slot"
+	    }
+	}
+
+	# Shortcut table (version 9 only).
+	if { $version >= 9 } {
+	    gdb_index_shortcut:
+	    _op .4byte $_gdb_index_main_lang "Language"
+	    if { $_gdb_index_main_lang == 0 } {
+		_op .4byte 0 "Name offset"
+	    } else {
+		_op .4byte "$_gdb_index_main_name_idx" \
+		    "Name offset"
+	    }
+	}
+
+	# The constant pool is CU vectors first, and then name
+	# strings.
+	gdb_index_constant_pool:
+
+	# Generate the .gdb_index constant pool.
+	set name_idx 0
+	foreach entry $_gdb_index_names {
+	    lassign $entry name entries_list
+	    define_label [lindex $cu_vec_labels $name_idx]
+
+	    # Each entry in the ENTRIES_LIST is itself a list
+	    # containing the details needed to create an entry in
+	    # the CU vector.  Each CU vector starts with a count
+	    # of the entries in the list.
+	    set num_entries [llength $entries_list]
+
+	    _op .4byte $num_entries "CU vector length"
+	    foreach cu_entry $entries_list {
+		lassign $cu_entry cu_ref kind scope
+		set cu_index [_gdb_index_resolve_cu_ref $cu_ref]
+		set packed [_gdb_index_pack_entry $cu_index $kind $scope]
+		_op .4byte $packed "CU index and attributes"
+	    }
+	    incr name_idx
+	}
+
+	set name_idx 0
+	foreach entry $_gdb_index_names {
+	    lassign $entry name
+	    define_label [lindex $str_labels $name_idx]
+	    _op .ascii [_quote $name]
+	    incr name_idx
+	}
+
     }
 
     # Add the strings in ARGS to the .debug_str section, and create a
