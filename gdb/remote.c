@@ -16199,8 +16199,8 @@ remote_target::upload_tracepoints ()
   /* Ask for a first packet of tracepoint definition.  */
   putpkt ("qTfP");
   getpkt (&rs->buf);
-  char *p = rs->buf.data ();
-  while (*p && *p != 'l')
+  const char *p = rs->buf.data ();
+  while (*p != '\0' && *p != 'l' && *p != 'E')
     {
       parse_tracepoint_definition (p, tracepoints);
       /* Ask for another packet of tracepoint definition.  */
@@ -16208,6 +16208,12 @@ remote_target::upload_tracepoints ()
       getpkt (&rs->buf);
       p = rs->buf.data ();
     }
+
+  packet_result result = packet_check_result (p);
+  if (result.status () == PACKET_ERROR)
+    error (_("remote error during tracepoint upload: %s"),
+	   result.err_msg ());
+
   return tracepoints;
 }
 

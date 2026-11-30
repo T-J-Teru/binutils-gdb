@@ -1,0 +1,411 @@
+# This testcase is part of GDB, the GNU debugger.
+#
+# Copyright 2026 Free Software Foundation, Inc.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+# Check that gdbserver doesn't reference a removed tracepoint.
+#
+# The qTfP packet starts fetching tracepoint information, and gdbserver
+# records the current tracepoint in a static variable.  If the current
+# tracepoint being fetched is removed before the upload finishes, for example
+# because installing the tracepoint failed while tracing was already active,
+# then a following qTsP used to reference the freed tracepoint.  This bug has
+# since been fixed, and this test exercises different scenarios relating to
+# this bug.
+#
+# This test works best when gdbserver is built with the address sanitizers,
+# as use of the freed tracepoint will trigger the sanitizer.
+
+load_lib gdbserver-support.exp
+load_lib trace-support.exp
+
+require allow_gdbserver_tests
+
+standard_testfile normal.c
+
+if {[build_executable "failed to build" $testfile $srcfile]} {
+    return
+}
+
+# Start GDB and gdbserver.  Connect to gdbserver.  Run to a breakpoint at
+# the start of main.
+proc setup_for_test {} {
+    save_vars { ::GDBFLAGS } {
+	# If GDB and GDBserver are both running locally, set the sysroot to
+	# avoid reading files via the remote protocol.
+	if { ![is_remote host] && ![is_remote target] } {
+	    set ::GDBFLAGS "$::GDBFLAGS -ex \"set sysroot\""
+	}
+	clean_restart $::testfile
+    }
+
+    # Make sure we're disconnected, in case we're testing with an
+    # extended-remote board, therefore already connected.
+    gdb_test "disconnect" ".*"
+
+    # Start gdbserver and connect.
+    set res [gdbserver_run ""]
+    if {![gdb_assert {$res == 0} "connect"]} {
+	return
+    }
+
+    # Get into position for the test; the tracepoint installation below
+    # needs a running inferior.
+    gdb_breakpoint main
+    gdb_continue_to_breakpoint "breakpoint in main"
+}
+
+# Send PACKET using 'maint packet PACKET'.  Extract the result packet and
+# match it against REGEX.  TESTNAME is used as the name of the test, which
+# defaults to PACKET.
+proc maint_packet_test { packet regex { testname "" } } {
+    if { $testname eq "" } {
+	set testname $packet
+    }
+
+    set answer ""
+    gdb_test_multiple "maint packet $packet" "$testname (send packet)" {
+	-re -wrap "\r\nreceived: \"(\[^\r\n\]+)\"" {
+	    set answer $expect_out(1,string)
+	}
+    }
+
+    gdb_assert {[regexp $regex $answer]} $testname
+}
+
+setup_for_test
+
+if {![gdb_target_supports_trace]} {
+    unsupported "target doesn't support trace"
+    return
+}
+
+# Ensure qTsP without a qTfP gives an error.
+maint_packet_test "qTsP" "^E01$"
+
+# Find an invalid address that can be used by multiple tests in this file.
+# The address is in hex, but is missing the '0x' prefix so it can be used in
+# remote packets.
+set invalid_addr 1000
+set address_is_unreadable false
+gdb_test_multiple "x/1w 0x${invalid_addr}" "address is unreadable" -lbl {
+    -re "\r\n0x${invalid_addr}:\\s+Cannot access memory at address 0x${invalid_addr}(?=\r\n)" {
+	set address_is_unreadable true
+	exp_continue
+    }
+
+    -re -wrap "" {
+	if {!$address_is_unreadable} {
+	    unsupported "no invalid address found"
+	    return
+	}
+    }
+}
+
+# Find a valid address for use in multiple tests in this file.  Strip off
+# the '0x' prefix so the address can be used in remote packets.
+set valid_addr [get_hexadecimal_valueof main 0x0 "get main address"]
+set valid_addr [string range $valid_addr 2 end]
+
+# Send QTStart packet to gdbserver to start a trace experiment.  If
+# gdbserver replies with qRelocInsn then we are being asked to do additional
+# work which this script doesn't support; send an error back to gdbserver
+# and return false.
+#
+# If instead we get back 'OK' then the trace experiment was started
+# successfully, return true.
+proc send_qtstart {} {
+    gdb_test_multiple "maint packet QTStart" "start tracing" {
+	-re -wrap "\r\nreceived: \"OK\"" {
+	    pass $gdb_test_name
+	    return true
+	}
+
+	-re -wrap "\r\nreceived: \"qRelocInsn.*" {
+	    # If we get back qRelocInsn then we're not going to be able to
+	    # handle that using 'maint packet ...', so skip this test.
+	    unsupported $gdb_test_name
+
+	    # Send an error back.  This should move gdbserver out of the
+	    # secondary packet loop where it handles qRelocInsn.
+	    send_gdb "maint packet E01\n"
+	}
+    }
+
+    return false
+}
+
+# Create a single tracepoint.  Start fetching the tracepoint information
+# from gdbserver, then cause the single tracepoint to be deleted.  Ask
+# gdbserver for the next piece of tracepoint information; we should get back
+# an error as the current tracepoint has been deleted.
+proc_with_prefix remove_the_only_tracepoint { no_delete } {
+    setup_for_test
+
+    # Start tracing.
+    if {![send_qtstart]} {
+	return
+    }
+
+    # Define tracepoint 1, and send a trailing hyphen so that gdbserver will not
+    # try to install the tracepoint until the second QTDP packet arrives.
+    maint_packet_test "QTDP:1:${::invalid_addr}:D:1:1-" "^OK$" \
+	"define tracepoint"
+
+    # Start fetching tracepoint information.  gdbserver records the first
+    # tracepoint as the current tracepoint.  Sending this packet, at this
+    # point, probably doesn't make much sense, but a misconfigured debug
+    # client might do this.
+    maint_packet_test "qTfP" "^T1:${::invalid_addr}:D:1:1$" \
+	"start tracepoint info fetch"
+
+    if { $no_delete } {
+	# Don't cause the tracepoint to be deleted.  Ask for more tracepoint
+	# information.  There is no additional information so expect the 'l'
+	# end of list marker.
+	maint_packet_test "qTsP" "^l$" \
+	    "tracepoint information is complete"
+    } else {
+	# Send the second packet of the tracepoint definition.  With no trailing
+	# hyphen gdbserver will now try to install the tracepoint.  The address is
+	# not mapped within the inferior so the install fails, and gdbserver
+	# removes the tracepoint.  gdbserver should reset the current tracepoint.
+	# At one point there was a bug and this reset didn't happen.
+	maint_packet_test "QTDP:-1:${::invalid_addr}:R" "^E01$" \
+	    "install tracepoint fails"
+
+	# Ask for the next piece of tracepoint information; gdbserver should
+	# not reference the removed tracepoint, and should just report an
+	# error instead.
+	maint_packet_test "qTsP" "^E01$" "qTsP returns an error"
+    }
+}
+
+# Create two tracepoints, each with an action attached.  As tracepoints are
+# not inserted until their actions are delivered we can mix tracepoint
+# creation with other packets.
+#
+# The flow is:
+#   1. Start tracepoint #1 (QTDP packet).
+#   2. Start tracepoint #2 (QTDP packet).
+#   3. Finish tracepoint #2 (QTDP packet).
+#   4. Start tracepoint fetch (qTfP packet).
+#   5. Finish tracepoint #1 (QTDP packet).
+#   6. Fetch additional tracepoint data (qTsP packet).
+#
+# At step (3) tracepoint #2 is completed successfully and inserted.  At step
+# (4) tracepoint #1 becomes the current tracepoint.  At step (5) we send the
+# action for tracepoint #1, but this tracepoint was placed at an invalid
+# address, and so will be deleted.  When we ask for more tracepoint data in
+# step (6) we will get back an error.
+proc_with_prefix remove_selected_of_two_tracepoints { no_delete } {
+    setup_for_test
+
+    # Start tracing.
+    if {![send_qtstart]} {
+	return
+    }
+
+    # Start defining tracepoint 1.  Send a trailing hyphen so that gdbserver
+    # will not try to install the tracepoint until the second QTDP packet
+    # arrives to complete the tracepoint.
+    maint_packet_test "QTDP:1:${::invalid_addr}:D:1:1-" "^OK$" \
+	"define tracepoint 1"
+
+    # Start defining tracepoint 2.  As above, send trailing hyphen.
+    maint_packet_test "QTDP:2:${::valid_addr}:D:1:1-" "^OK$" \
+	"define tracepoint 2"
+
+    # Finish defining tracepoint #2.  As this tracepoint is at a valid address
+    # this tracepoint will be inserted correctly.
+    maint_packet_test "QTDP:-2:${::valid_addr}:R" "^OK$" \
+	"install tracepoint 2 succeeds"
+
+    # Start fetching tracepoint information.  This sets the current tracepoint
+    # to tracepoint #1 which we started above.
+    maint_packet_test "qTfP" "^T1:${::invalid_addr}:D:1:1$" \
+	"start tracepoint information fetch"
+
+    if { $no_delete } {
+	# Ask for the next piece of tracepoint information.  As tracepoint #1
+	# has not had an action attached, this will move to tracepoint #2.
+	maint_packet_test "qTsP" "^T2:${::valid_addr}:D:1:1$" \
+	    "start fetching information about tracepoint #2"
+    } else {
+	# Finish defining tracepoint #1.  This tracepoint is at an invalid
+	# address which means the tracepoint will be deleted.  As this is the
+	# current tracepoint for information fetching this will invalidate the
+	# fetch.
+	maint_packet_test "QTDP:-1:${::invalid_addr}:R" "^E01$" \
+	    "install tracepoint 1 fails"
+
+	# Ask for the next piece of tracepoint information.  The current
+	# tracepoint will have been cleared, so we should get back an error.
+	maint_packet_test "qTsP" "^E01$" "qTsP returns an error"
+    }
+}
+
+# Similar to remove_selected_of_two_tracepoints, start creating two
+# tracepoints, send qTfP then qTsP so the current tracepoint points at the
+# second tracepoint, then cause the first tracepoint to be deleted.  After
+# this check that qTsP returns an error.
+proc_with_prefix remove_non_selected_of_two_tracepoints { no_delete } {
+    setup_for_test
+
+    # Start tracing.
+    if {![send_qtstart]} {
+	return
+    }
+
+    # Start defining tracepoint 1.  Send a trailing hyphen so that gdbserver
+    # will not try to install the tracepoint until the second QTDP packet
+    # arrives to complete the tracepoint.
+    maint_packet_test "QTDP:1:${::invalid_addr}:D:1:1-" "^OK$" \
+	"define tracepoint 1"
+
+    # Start defining tracepoint 2.  As above, send trailing hyphen.
+    maint_packet_test "QTDP:2:${::valid_addr}:D:1:1-" "^OK$" \
+	"define tracepoint 2"
+
+    # Finish defining tracepoint #2.  As this tracepoint is at a valid address
+    # this tracepoint will be inserted correctly.
+    maint_packet_test "QTDP:-2:${::valid_addr}:R" "^OK$" \
+	"install tracepoint 2 succeeds"
+
+    # Start fetching tracepoint information.  This sets the current tracepoint
+    # to tracepoint #1 which we started above.
+    maint_packet_test "qTfP" "^T1:${::invalid_addr}:D:1:1$" \
+	"start tracepoint information fetch"
+
+    # As tracepoint #1 has not yet had an action attached, this qTsP will
+    # start returning information about tracepoint #2.
+    maint_packet_test "qTsP" "^T2:${::valid_addr}:D:1:1$" \
+	"move to second tracepoint"
+
+    if { $no_delete } {
+	# Ask for the next piece of tracepoint information, this will be the
+	# action for tracepoint #2.
+	maint_packet_test "qTsP" "^A2:${::valid_addr}:R$" \
+	    "tracepoint info continues"
+    } else {
+	# Finish defining tracepoint #1.  This tracepoint is at an invalid
+	# address which means the tracepoint will be deleted.  This is not the
+	# current tracepoint, but gdbserver will still invalidate the current
+	# tracepoint download as any partially downloaded list is now out of
+	# date.
+	maint_packet_test "QTDP:-1:${::invalid_addr}:R" "^E01$" \
+	    "install tracepoint 1 fails"
+
+	# Ask for the next piece of tracepoint information.  If we had not
+	# just caused tracepoint #1 to be deleted then this should be the
+	# action for tracepoint #2.  Instead, as tracepoint #1 was deleted, we
+	# will get an error.
+	maint_packet_test "qTsP" "^E01$" "qTsP returns an error"
+    }
+}
+
+# Create a single tracepoint.  Send qTfP so the single tracepoint becomes the
+# current tracepoint.  When NO_DELETE is false, send QTinit to remove all
+# tracepoints.  Send qTsP to try and read more tracepoint data from the
+# current tracepoint, this should return an error as the tracepoints were
+# deleted.
+#
+# When NO_DELETE is true the test skips the QTinit packet, this means the
+# final qTsP will succeed.
+proc_with_prefix qtinit_single_tracepoint { no_delete } {
+    setup_for_test
+
+    # Start tracing.
+    if {![send_qtstart]} {
+	return
+    }
+
+    # Define the tracepoint.  As before the trailing hyphen indicates that
+    # more packets for this tracepoint will follow.
+    maint_packet_test "QTDP:2:${::valid_addr}:D:1:1-" "^OK$" \
+	"define tracepoint"
+
+    # Send an action packet for the tracepoint.  Installing the tracepoint
+    # succeeds as the address is mapped, so the tracepoint is left in place
+    # within gdbserver.
+    maint_packet_test "QTDP:-2:${::valid_addr}:R" "^OK$" \
+	"add action to tracepoint"
+
+    # Start a new tracepoint info fetch.  This causes gdbserver to record the
+    # tracepoint as the current tracepoint.
+    maint_packet_test "qTfP" "^T2:${::valid_addr}:D:1:1$" \
+	"start fetching tracepoint information"
+
+    if { $no_delete } {
+	# Don't call QTinit, this leaves the tracepoint list untouched.  This
+	# qTsP packet will return the action associated with tracepoint #2.
+	maint_packet_test "qTsP" "^A2:${::valid_addr}:R$" \
+	    "tracepoint info continues"
+    } else {
+	# Send a QTinit packet.  gdbserver discards its whole tracepoint list.
+	# At one point there was a bug and the tracepoint list was not freed
+	# (but was leaked), and the current tracepoint still pointed into the
+	# non-freed list.
+	maint_packet_test "QTinit" "^OK$" "reinitialize the trace"
+
+	# Ask for the next piece of the tracepoint data.  Due to the QTinit
+	# the current tracepoint will have been reset and so we get back an
+	# error.
+	maint_packet_test "qTsP" "^E01$" "qTsP returns an error"
+    }
+}
+
+# Install a tracepoint, start downloading the tracepoint information, then add
+# a new tracepoint.  The addition of the new tracepoint should invalidate the
+# in-progress tracepoint download.  The next qTsP packet should then return an
+# error.
+
+proc_with_prefix add_tracepoint_during_download {} {
+    setup_for_test
+
+    # Start tracing.
+    if {![send_qtstart]} {
+	return
+    }
+
+    # Define tracepoint #1, send the full tracepoint including actions.
+    maint_packet_test "QTDP:1:${::valid_addr}:D:1:1-" "^OK$" \
+	"start defining tracepoint 1"
+    maint_packet_test "QTDP:-1:${::valid_addr}:R" "^OK$" \
+	"add action to tracepoint 1"
+
+    # Start a new tracepoint info fetch.  This causes gdbserver to record
+    # tracepoint #1 as the current tracepoint.
+    maint_packet_test "qTfP" "^T1:${::valid_addr}:D:1:1$" \
+	"start fetching tracepoint information"
+
+    # Now start defining a second tracepoint, but don't send the actions just
+    # yet.  This will invalidate the current tracepoint download.
+    maint_packet_test "QTDP:2:${::valid_addr}:D:1:1-" "^OK$" \
+	"start defining tracepoint 2"
+
+    # Ask for the next piece of the tracepoint data.  Due to the QTDP the
+    # current tracepoint fetch will have been invalidated and so we get back
+    # an error.
+    maint_packet_test "qTsP" "^E01$" "qTsP returns an error"
+}
+
+foreach_with_prefix no_delete { false true } {
+    remove_the_only_tracepoint $no_delete
+    remove_selected_of_two_tracepoints $no_delete
+    remove_non_selected_of_two_tracepoints $no_delete
+    qtinit_single_tracepoint $no_delete
+}
+add_tracepoint_during_download

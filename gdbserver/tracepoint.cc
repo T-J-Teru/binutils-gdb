@@ -204,6 +204,24 @@ static struct
 
 static struct ipa_sym_addresses ipa_sym_addrs;
 
+/* State variables to help return all the tracepoint bits.  */
+static struct tracepoint *cur_tpoint;
+static unsigned int cur_action;
+static unsigned int cur_step_action;
+static struct source_string *cur_source_string;
+static struct trace_state_variable *cur_tsv;
+
+/* Set the global cur_tpoint to TP.  Reset the other globals that are used
+   to iterate within a tracepoint.  */
+
+static void
+set_cur_tpoint (struct tracepoint *tp)
+{
+  cur_tpoint = tp;
+  cur_action = cur_step_action = 0;
+  cur_source_string = nullptr;
+}
+
 static int read_inferior_integer (CORE_ADDR symaddr, int *val);
 
 static void
@@ -1745,6 +1763,11 @@ add_tracepoint (int num, CORE_ADDR addr)
 
   seen_step_action_flag = 0;
 
+  /* Clear the current tracepoint information.  If the client is fetching
+     the tracepoint list and adds a new tracepoint then the list is out of
+     date.  Clearing this will cause an error on the next qTsP packet.  */
+  set_cur_tpoint (nullptr);
+
   return tpoint;
 }
 
@@ -1764,6 +1787,14 @@ find_tracepoint (int id, CORE_ADDR addr)
   return NULL;
 }
 
+/* Free the tracepoint object TP.  */
+
+static void
+free_tracepoint (struct tracepoint *tp)
+{
+  xfree (tp);
+}
+
 /* Remove TPOINT from global list.  */
 
 static void
@@ -1771,18 +1802,33 @@ remove_tracepoint (struct tracepoint *tpoint)
 {
   struct tracepoint *tp, *tp_prev;
 
-  for (tp = tracepoints, tp_prev = NULL; tp && tp != tpoint;
+  for (tp = tracepoints, tp_prev = nullptr; tp != nullptr && tp != tpoint;
        tp_prev = tp, tp = tp->next)
     ;
 
-  if (tp)
+  if (tp != nullptr)
     {
-      if (tp_prev)
+      if (tp_prev != nullptr)
 	tp_prev->next = tp->next;
       else
 	tracepoints = tp->next;
 
-      xfree (tp);
+      /* If CUR_TPOINT is set then the debug client is in the middle of
+	 downloading the tracepoint list.  Reset CUR_TPOINT now.  The next
+	 time the client sends a qTsP packet the client will get an error.
+	 We do this because the list the client is in the middle of
+	 downloading is no longer valid, this seems like a reasonable way to
+	 communicate this to the debug client.  */
+      set_cur_tpoint (nullptr);
+
+      /* Also reset the other two global tracepoint pointers if they point
+	 at the freed tracepoint.  */
+      if (error_tracepoint == tp)
+	error_tracepoint = nullptr;
+      if (stopping_tracepoint == tp)
+	stopping_tracepoint = nullptr;
+
+      free_tracepoint (tp);
     }
 }
 
@@ -2270,6 +2316,19 @@ cmd_qtinit (char *packet)
   clear_installed_tracepoints ();
   clear_readonly_regions ();
 
+  /* Reset all the global tracepoint pointers before we free all the
+     tracepoint objects.  */
+  set_cur_tpoint (nullptr);
+  error_tracepoint = nullptr;
+  stopping_tracepoint = nullptr;
+
+  /* Free all tracepoint objects and reset the list pointer.  */
+  struct tracepoint *tpoint, *tpoint_next;
+  for (tpoint = tracepoints; tpoint != nullptr; tpoint = tpoint_next)
+    {
+      tpoint_next = tpoint->next;
+      free_tracepoint (tpoint);
+    }
   tracepoints = nullptr;
 
   /* Clear out any leftover trace state variables.  Ones with target
@@ -3637,13 +3696,6 @@ cmd_qtp (char *own_buf)
 	   tpoint->traceframe_usage);
 }
 
-/* State variables to help return all the tracepoint bits.  */
-static struct tracepoint *cur_tpoint;
-static unsigned int cur_action;
-static unsigned int cur_step_action;
-static struct source_string *cur_source_string;
-static struct trace_state_variable *cur_tsv;
-
 /* Compose a response that is an imitation of the syntax by which the
    tracepoint was originally downloaded.  */
 
@@ -3711,11 +3763,9 @@ cmd_qtfp (char *packet)
 {
   trace_debug ("Returning first tracepoint definition piece");
 
-  cur_tpoint = tracepoints;
-  cur_action = cur_step_action = 0;
-  cur_source_string = NULL;
+  set_cur_tpoint (tracepoints);
 
-  if (cur_tpoint)
+  if (cur_tpoint != nullptr)
     response_tracepoint (packet, cur_tpoint);
   else
     strcpy (packet, "l");
@@ -3731,11 +3781,15 @@ cmd_qtsp (char *packet)
 {
   trace_debug ("Returning subsequent tracepoint definition piece");
 
-  if (!cur_tpoint)
+  if (cur_tpoint == nullptr)
     {
-      /* This case would normally never occur, but be prepared for
-	 GDB misbehavior.  */
-      strcpy (packet, "l");
+      /* This case would normally never occur.  We can reach here for two
+	 reasons.  Either CUR_TPOINT, the current tracepoint, has been reset
+	 due to modifications to the tracepoint list during a qTfP/qTsP
+	 sequence.  Or, the debug client has sent an unexpected qTsP packet,
+	 either without first sending qTfP, or after already having received
+	 the end of list marker from qTfP or qTsP.  */
+      write_enn (packet);
     }
   else if (cur_action < cur_tpoint->numactions)
     {
@@ -3749,11 +3803,11 @@ cmd_qtsp (char *packet)
 		       cur_tpoint->step_actions_str[cur_step_action], 1);
       ++cur_step_action;
     }
-  else if ((cur_source_string
-	    ? cur_source_string->next
-	    : cur_tpoint->source_strings))
+  else if ((cur_source_string != nullptr
+	    ? cur_source_string->next != nullptr
+	    : cur_tpoint->source_strings != nullptr))
     {
-      if (cur_source_string)
+      if (cur_source_string != nullptr)
 	cur_source_string = cur_source_string->next;
       else
 	cur_source_string = cur_tpoint->source_strings;
@@ -3761,10 +3815,8 @@ cmd_qtsp (char *packet)
     }
   else
     {
-      cur_tpoint = cur_tpoint->next;
-      cur_action = cur_step_action = 0;
-      cur_source_string = NULL;
-      if (cur_tpoint)
+      set_cur_tpoint (cur_tpoint->next);
+      if (cur_tpoint != nullptr)
 	response_tracepoint (packet, cur_tpoint);
       else
 	strcpy (packet, "l");

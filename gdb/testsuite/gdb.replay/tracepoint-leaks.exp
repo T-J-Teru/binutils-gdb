@@ -348,6 +348,33 @@ proc_with_prefix tsave_bad_tsv { good_logfile } {
 	[standard_output_file "bad-tsv.tsave"]
 }
 
+# Change GOOD_LOGFILE converting one of the qTsP packet replies (but not the
+# first) into an error (E01).  Rerun the test, but now we expect the tsave
+# to fail with an error.
+proc_with_prefix tsave_tracepoint_error { good_logfile } {
+    # Create a corrupted logfile from GOOD_LOGFILE.
+    set remote_log [standard_output_file "tsave_tracepoint_error.log"]
+    replace_matching_line $good_logfile $remote_log \
+	{r \$T5:([0-9a-f]+):E:0:0} {r \$E01}
+
+    replay_tsave_test $remote_log \
+	"^remote error during tracepoint upload: 01" \
+	[standard_output_file "tracepoint-error.tsave"]
+}
+
+# Change GOOD_LOGFILE converting one of the qTsV packet replies (but not the
+# first) into an error (E01).  Rerun the test, but now we expect the tsave
+# to fail with an error message.
+proc_with_prefix tsave_tsv_error { good_logfile } {
+    # Create a corrupted logfile from GOOD_LOGFILE.
+    set remote_log [standard_output_file "tsave_tsv_error.log"]
+    replace_matching_line $good_logfile $remote_log \
+	{r \$2:1:0:76617231} {r \$E01}
+
+    replay_tsave_test $remote_log "^bad tsv definition: E01" \
+	[standard_output_file "tsv-error.tsave"]
+}
+
 # Change GOOD_LOGFILE to corrupt one of the qTsP packet replies (but not the
 # first).  Rerun the test, but now we expect the 'target remote' to fail
 # with an error complaining about an invalid tracepoint packet.
@@ -371,6 +398,31 @@ proc_with_prefix reconnect_bad_tsv { good_logfile } {
 	{r \$2:1:0:76617231} {r \$2,1,0,76617231}
 
     replay_reconnect_test $remote_log "bad tsv definition: 2,1,0,76617231"
+}
+
+# Change GOOD_LOGFILE converting one of the qTsP packet replies (but not the
+# first) into an error (E01).  Rerun the test, but now we expect the tsave
+# to fail with an error message.
+proc_with_prefix reconnect_tracepoint_error { good_logfile } {
+    # Create a corrupted logfile from GOOD_LOGFILE.
+    set remote_log [standard_output_file "reconnect_tracepoint_error.log"]
+    replace_matching_line $good_logfile $remote_log \
+	{r \$T5:([0-9a-f]+):E:0:0} {r \$E01}
+
+    replay_reconnect_test $remote_log \
+	"remote error during tracepoint upload: 01"
+}
+
+# Change GOOD_LOGFILE converting one of the qTsV packet replies (but not the
+# first) into an error (E01).  Rerun the test, but now we expect the tsave
+# to fail with an error message.
+proc_with_prefix reconnect_tsv_error { good_logfile } {
+    # Create a corrupted logfile from GOOD_LOGFILE.
+    set remote_log [standard_output_file "reconnect_tsv_error.log"]
+    replace_matching_line $good_logfile $remote_log \
+	{r \$2:1:0:76617231} {r \$E01}
+
+    replay_reconnect_test $remote_log "bad tsv definition: E01"
 }
 
 # Change the saved trace file GOOD_TSAVE, corrupting one of the tracepoint
@@ -411,8 +463,14 @@ if {![record_initial_logfiles $remote_log_tsave $remote_log_reconnect \
 reconnect_bad_tracepoint $remote_log_reconnect
 reconnect_bad_tsv $remote_log_reconnect
 
+reconnect_tracepoint_error $remote_log_reconnect
+reconnect_tsv_error $remote_log_reconnect
+
 tsave_bad_tracepoint $remote_log_tsave
 tsave_bad_tsv $remote_log_tsave
+
+tsave_tracepoint_error $remote_log_tsave
+tsave_tsv_error $remote_log_tsave
 
 tfile_target_bad_tracepoint $tsave_filename
 tfile_target_bad_tsv $tsave_filename
