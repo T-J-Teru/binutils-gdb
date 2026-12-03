@@ -1787,11 +1787,50 @@ find_tracepoint (int id, CORE_ADDR addr)
   return NULL;
 }
 
+/* Free memory associated with ACTION.  */
+
+static void
+free_tracepoint_action (struct tracepoint_action *action)
+{
+  if (action->type == 'X')
+    gdb_free_agent_expr (((struct eval_expr_action *) action)->expr);
+
+  XDELETE (action);
+}
+
 /* Free the tracepoint object TP.  */
 
 static void
 free_tracepoint (struct tracepoint *tp)
 {
+  source_string *ss_next = nullptr;
+  for (source_string *ss = tp->source_strings;
+       ss != nullptr;
+       ss = ss_next)
+    {
+      ss_next = ss->next;
+      xfree (ss->str);
+      xfree (ss->type);
+      XDELETE (ss);
+    }
+
+  for (int act_num = 0; act_num < tp->num_step_actions; ++act_num)
+    {
+      free_tracepoint_action (tp->step_actions[act_num]);
+      xfree (tp->step_actions_str[act_num]);
+    }
+  XDELETEVEC (tp->step_actions);
+  XDELETEVEC (tp->step_actions_str);
+
+  for (uint32_t act_num = 0; act_num < tp->numactions; ++act_num)
+    {
+      free_tracepoint_action (tp->actions[act_num]);
+      xfree (tp->actions_str[act_num]);
+    }
+  XDELETEVEC (tp->actions);
+  XDELETEVEC (tp->actions_str);
+  gdb_free_agent_expr (tp->cond);
+
   xfree (tp);
 }
 

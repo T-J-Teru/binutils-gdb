@@ -316,14 +316,19 @@ proc_with_prefix remove_non_selected_of_two_tracepoints { no_delete } {
     }
 }
 
-# Create a single tracepoint.  Send qTfP so the single tracepoint becomes the
-# current tracepoint.  When NO_DELETE is false, send QTinit to remove all
-# tracepoints.  Send qTsP to try and read more tracepoint data from the
-# current tracepoint, this should return an error as the tracepoints were
-# deleted.
+# Create a single tracepoint with a register collection action, an agent
+# expression action, and a while-stepping action.  Send qTfP so the single
+# tracepoint becomes the current tracepoint.  When NO_DELETE is false, send
+# QTinit to remove all tracepoints.  Send qTsP to try and read more
+# tracepoint data from the current tracepoint; this should return an error
+# as the tracepoints were deleted.
 #
-# When NO_DELETE is true the test skips the QTinit packet, this means the
-# final qTsP will succeed.
+# When NO_DELETE is true the test skips the QTinit packet, which means the
+# following qTsP packets will return each of the tracepoint's actions.
+#
+# Freeing the tracepoint in response to QTinit must also free each of its
+# actions.  This is only checked when the test is run with leak detection
+# enabled.
 proc_with_prefix qtinit_single_tracepoint { no_delete } {
     setup_for_test
 
@@ -337,11 +342,19 @@ proc_with_prefix qtinit_single_tracepoint { no_delete } {
     maint_packet_test "QTDP:2:${::valid_addr}:D:1:1-" "^OK$" \
 	"define tracepoint"
 
-    # Send an action packet for the tracepoint.  Installing the tracepoint
-    # succeeds as the address is mapped, so the tracepoint is left in place
-    # within gdbserver.
-    maint_packet_test "QTDP:-2:${::valid_addr}:R" "^OK$" \
-	"add action to tracepoint"
+    # Send the action packets for the tracepoint: a register collection, an
+    # agent expression ('X'), and a while-stepping action ('S').  The agent
+    # expression is 'const8 1; end'; it is never evaluated, as the
+    # tracepoint is never hit.  The final packet has no trailing hyphen, so
+    # gdbserver installs the tracepoint.  Installing the tracepoint succeeds
+    # as the address is mapped, so the tracepoint is left in place within
+    # gdbserver.
+    maint_packet_test "QTDP:-2:${::valid_addr}:R-" "^OK$" \
+	"add register action to tracepoint"
+    maint_packet_test "QTDP:-2:${::valid_addr}:X3,220127-" "^OK$" \
+	"add expression action to tracepoint"
+    maint_packet_test "QTDP:-2:${::valid_addr}:SR" "^OK$" \
+	"add step action to tracepoint"
 
     # Start a new tracepoint info fetch.  This causes gdbserver to record the
     # tracepoint as the current tracepoint.
@@ -349,10 +362,17 @@ proc_with_prefix qtinit_single_tracepoint { no_delete } {
 	"start fetching tracepoint information"
 
     if { $no_delete } {
-	# Don't call QTinit, this leaves the tracepoint list untouched.  This
-	# qTsP packet will return the action associated with tracepoint #2.
+	# Don't call QTinit; this leaves the tracepoint list untouched.  Each
+	# qTsP packet returns one of the actions associated with tracepoint
+	# #2, with the while-stepping action last.
 	maint_packet_test "qTsP" "^A2:${::valid_addr}:R$" \
-	    "tracepoint info continues"
+	    "fetch register action"
+	maint_packet_test "qTsP" "^A2:${::valid_addr}:X3,220127$" \
+	    "fetch expression action"
+	maint_packet_test "qTsP" "^S2:${::valid_addr}:R$" \
+	    "fetch step action"
+	maint_packet_test "qTsP" "^l$" \
+	    "tracepoint information is complete"
     } else {
 	# Send a QTinit packet.  gdbserver discards its whole tracepoint list.
 	# At one point there was a bug and the tracepoint list was not freed
