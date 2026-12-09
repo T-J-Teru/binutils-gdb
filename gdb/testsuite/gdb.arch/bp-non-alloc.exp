@@ -1,0 +1,181 @@
+# Copyright (C) 2026 Free Software Foundation, Inc.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+# A number of tests for how GDB sets the section index on a function symbol.
+#
+# Within GDB allocatable sections hold a pointer back to their containing
+# objfile, but non-allocatable sections do not.  If we end up associating a
+# function symbol with the index of a non-allocatable section then GDB will
+# end up trying to dereference this nullptr, and segfault.
+#
+# See the individual test comments for the exact setups, but the idea is to
+# create test executables with uncommon segment and section configurations
+# to ensure that GDB doesn't try and use a non-allocatable section.
+
+# This test has a custom linker script so may not work on all targets.  It
+# has been confirmed to work on arm-none-eabi, riscv64-unknown-elf,
+# x86_64-linux-gnu, powerpc64le-linux-gnu, and aarch64-linux-gnu.
+require { is_any_target "arm*-*-*" "riscv*-*-*" "x86_64*-*-*" \
+	     "powerpc*-*-*" "aarch64*-*-*" } is_elf_target
+
+standard_testfile
+
+set linker_script $srcdir/$subdir/$testfile.ld
+
+# Prevent future.exp from adding -lm to the link.  With -nostdlib and a
+# custom linker script, -lm might cause the link to fail.
+save_target_board_info { mathlib } {
+    unset_board_info mathlib
+    set_board_info mathlib ""
+
+    set options "debug ldscript=-Wl,-T${linker_script} ldflags=-nostdlib"
+    if {[build_executable "build executable" $testfile $srcfile $options]} {
+	return
+    }
+}
+
+# Some tests require objcopy.
+set objcopy_program [gdb_find_objcopy]
+
+# Start GDB and place a breakpoint on 'main'.  Check the breakpoint was
+# created, and run 'info functions'.  Finish off with a simple check that
+# GDB is still running.
+proc start_gdb_and_run_tests { filename } {
+    clean_restart $filename
+
+    # The executable does not support actually running, so we do not run to
+    # main here.
+    gdb_breakpoint main -message
+    set bp_num [get_integer_valueof "\$bpnum" "*UNKNOWN*" \
+		    "get breakpoint number"]
+
+    # Confirm GDB is still working and that the b/p is visible.
+    gdb_test "info breakpoint $bp_num" \
+	"\r\n$bp_num\\s+breakpoint\\s+keep y\\s+$::hex in main at \[^\r\n\]+"
+
+    gdb_test "info functions main" ".*int main.*" "read symbols from objfile"
+
+    gdb_test "p 1 + 1" " = 2" "GDB is still running"
+}
+
+# Test that a breakpoint can be set on a function in an objfile that has all
+# of the following properties:
+#
+#   1. There is no section called ".text".
+#   2. The first section is non-allocatable.
+#   3. There are three LOAD segments.
+#
+# This previously caused GDB to segfault due to attempting to dereference a
+# nullptr objfile pointer within a sal section.
+proc_with_prefix no_text_and_first_is_non_allocatable {} {
+    start_gdb_and_run_tests $::testfile
+}
+
+# Check that GDB can still read symbols from an objfile that contains debug
+# information, but no allocatable sections at all.
+#
+# This tests the final fallback case in symfile_default_text_sect_index,
+# where an objfile's sect_index_text ends up pointing at a non-allocatable
+# section (section 0) just because there is no other possibility.
+#
+# Assigning the index of this section to a symbol is problematic because
+# there is no back-link from the section to the objfile.
+#
+# This test creates a new executable by copying the debug sections from the
+# original test binary.
+proc_with_prefix only_non_allocatable {} {
+    set debug_only_name ${::testfile}-debug-only
+    set debug_only_file [standard_output_file $debug_only_name]
+    # Send stderr to stdout because objcopy warns on stderr that there is an
+    # empty loadable segment, which makes Tcl think the command failed.
+    if {[catch {exec $::objcopy_program \
+		    -j .debug* \
+		    $::binfile $debug_only_file 2>@1} \
+	     output] != 0} {
+	untested "could not create objfile: $output"
+	return
+    }
+
+    start_gdb_and_run_tests $debug_only_name
+}
+
+# Check that GDB can still read symbols from an objfile where .text is
+# non-allocatable.
+#
+# In init_objfile_sect_indices GDB looks for a ".text" section, and if one
+# is found, no matter if it is allocatable or not, then this is used as the
+# objfile's text section.
+#
+# However, as discussed above, if we try to use a non-allocatable section as
+# the section for a symbol, then this will lead to nullptr dereferences.
+#
+# This test copies the debug sections and a non-allocatable section from the
+# original test binary, then renames the non-debug section to ".text".
+proc_with_prefix text_is_non_allocatable {} {
+    set non_alloc_text_name ${::testfile}-text
+    set non_alloc_text_file [standard_output_file $non_alloc_text_name]
+    # Send stderr to stdout because objcopy warns on stderr that there is an
+    # empty loadable segment, which makes Tcl think the command failed.
+    if {[catch {exec $::objcopy_program \
+		    -j .debug* -j .my_non_alloc_sec \
+		    --rename-section=.my_non_alloc_sec=.text \
+		    $::binfile $non_alloc_text_file 2>@1} \
+	     output] != 0} {
+	untested "could not create objfile: $output"
+	return
+    }
+
+    start_gdb_and_run_tests $non_alloc_text_name
+}
+
+# Check that GDB can cope with the case where the function symbol section is
+# allocatable, but not executable.
+#
+# This tests the case where symfile_default_text_sect_index can find an
+# allocatable section, but not one that is allocatable and executable.  In
+# order to achieve this we need to ensure that symfile_find_segment_sections
+# doesn't find a suitable match.
+#
+# This test creates a new executable from the original test binary by
+# retaining the debug sections and the .my_non_alloc_sec section, and
+# marking .my_non_alloc_sec as allocatable but not executable.  As this
+# section is outside all segments, the resulting executable has no
+# segments, just one allocatable section.  This is definitely not a
+# standard setup, but it means that, when GDB is looking for a section
+# for function symbols, it cannot use the segment layout, and must
+# instead choose based on the section attributes.  As there is no
+# executable section, .my_non_alloc_sec will be the best choice.
+proc_with_prefix no_exec_sections {} {
+    set no_exec_sections_name ${::testfile}-no-exec
+    set no_exec_sections_file [standard_output_file $no_exec_sections_name]
+    # Send stderr to stdout because objcopy warns on stderr that there is an
+    # empty loadable segment, which makes Tcl think the command failed.
+    if {[catch {exec $::objcopy_program \
+		    -j .debug* -j .my_non_alloc_sec \
+		    --set-section-flags .my_non_alloc_sec=alloc,readonly \
+		    $::binfile $no_exec_sections_file 2>@1} \
+	     output] != 0} {
+	untested "could not create objfile: $output"
+	return
+    }
+
+    start_gdb_and_run_tests $no_exec_sections_name
+}
+
+# Run the tests.
+no_text_and_first_is_non_allocatable
+only_non_allocatable
+text_is_non_allocatable
+no_exec_sections

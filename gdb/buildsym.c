@@ -172,7 +172,19 @@ buildsym_compunit::finish_block_internal
     {
       struct type *ftype = symbol->type ();
       symbol->set_value_block (block);
-      symbol->set_section_index (SECT_OFF_TEXT (m_objfile));
+
+      /* The SECT_OFF_TEXT of M_OBJFILE can point at a section which is not
+	 present in the objfile's section table; this happens, for example,
+	 when the objfile has no allocatable sections at all, in which case
+	 init_objfile_sect_indices falls back to section index 0.
+
+	 In that case leave the section index unset: obj_section () then
+	 returns nullptr, which callers handle, instead of returning a
+	 section whose objfile pointer is nullptr, which callers usually
+	 don't handle.  */
+      int text_sect_idx = SECT_OFF_TEXT (m_objfile);
+      if (m_objfile->sections_start[text_sect_idx].objfile != nullptr)
+	symbol->set_section_index (text_sect_idx);
       block->set_function (symbol);
 
       if (ftype->num_fields () <= 0)
