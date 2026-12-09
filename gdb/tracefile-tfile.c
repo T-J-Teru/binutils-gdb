@@ -462,6 +462,13 @@ tfile_target_open (const char *arg, int from_tty)
   struct uploaded_tp *uploaded_tps = NULL;
   struct uploaded_tsv *uploaded_tsvs = NULL;
 
+  /* Ensure UPLOADED_TPS and UPLOADED_TSVS are freed even on an exception
+     exit path.  Normally these are freed and reset to nullptr by the calls
+     to merge_uploaded_trace* at the end of this function.  Calling the
+     free_uploaded_* functions with a NULL pointer is safe.  */
+  SCOPE_EXIT { free_uploaded_tps (&uploaded_tps); };
+  SCOPE_EXIT { free_uploaded_tsvs (&uploaded_tsvs); };
+
   target_preopen (from_tty);
   std::string filename = extract_single_filename_arg (arg);
   if (filename.empty ())

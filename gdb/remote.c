@@ -5593,6 +5593,12 @@ remote_target::start_remote_1 (int from_tty, int extended_p)
     {
       struct uploaded_tsv *uploaded_tsvs = NULL;
 
+      /* Ensure UPLOADED_TSVS is freed if upload_trace_state_variables
+	 throws.  The call to merge_uploaded_trace_state_variables also
+	 frees this list, but it then sets UPLOADED_TSVS back to nullptr, so
+	 calling this a second time is harmless.  */
+      SCOPE_EXIT { free_uploaded_tsvs (&uploaded_tsvs); };
+
       upload_trace_state_variables (&uploaded_tsvs);
       merge_uploaded_trace_state_variables (&uploaded_tsvs);
     }
@@ -5762,6 +5768,12 @@ remote_target::start_remote_1 (int from_tty, int extended_p)
   if (get_trace_status (current_trace_status ()) != -1)
     {
       struct uploaded_tp *uploaded_tps = NULL;
+
+      /* Ensure UPLOADED_TPS is freed if upload_tracepoints throws.  The
+	 call to merge_uploaded_tracepoints also frees this list, but it
+	 then sets UPLOADED_TPS back to nullptr, so calling this a second
+	 time is harmless.  */
+      SCOPE_EXIT { free_uploaded_tps (&uploaded_tps); };
 
       if (current_trace_status ()->running)
 	gdb_printf (_("Trace is already running on the target.\n"));

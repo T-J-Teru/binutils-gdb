@@ -1,0 +1,418 @@
+# Copyright 2026 Free Software Foundation, Inc.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+# This test was written to expose some memory leaks that could occur if GDB
+# sees a corrupted tracepoint or trace state variable definition, either in
+# a reply to a qTsV or qTsP packet, or in a corrupted tsave file.  This test
+# doesn't actually detect the memory leak, that is, it doesn't FAIL if the
+# memory leak is present.  But running the test under valgrind does allow
+# the memory leak to be seen.
+#
+# The test starts by creating some tracepoints and trace state variables,
+# and then performs the following tests:
+#
+#   1. Call tsave, which downloads the trace related information from the
+#      server.  This test is replayed with the qTsV and qTsP replies
+#      corrupted.
+#
+#   2. Disconnect and reconnect to the server, which causes GDB to download
+#      all the trace related information from the server.  This test is also
+#      replayed with the qTsV and qTsP replies corrupted.
+#
+#   3. The valid tsave file from test #1 is corrupted to change a tracepoint
+#      and a trace state variable.  The corrupted tsave files are then
+#      opened with 'target tfile ...'.
+#
+# In all cases, corrupting a tracepoint and corrupting a trace state
+# variable are handled as separate tests.
+#
+# Before the leak was fixed GDB would leak the previously downloaded
+# tracepoints or trace state variables.
+
+load_lib gdbserver-support.exp
+load_lib gdbreplay-support.exp
+load_lib trace-support.exp
+
+require allow_gdbserver_tests
+require has_gdbreplay
+
+standard_testfile
+
+if { [build_executable "failed to build exec" $testfile $srcfile] } {
+    return
+}
+
+# Line numbers used by this test.
+set line1 [gdb_get_line_number "/* Location 1.  */"]
+set line2 [gdb_get_line_number "/* Location 2.  */"]
+set line3 [gdb_get_line_number "/* Location 3.  */"]
+set line4 [gdb_get_line_number "/* Location 4.  */"]
+
+# Assumes that GDB is running and connected to gdbserver or gdbreplay.
+# Continue to main, create some tracepoints and trace state variables, start
+# a trace session, then call tsave.  TSAVE_REGEXP is the pattern expected
+# from the tsave command and TSAVE_FILENAME is the file name to be used by
+# the tsave command.
+#
+# Stop the trace session and disconnect.
+proc run_test_core { tsave_regexp tsave_filename } {
+    gdb_breakpoint main
+    gdb_continue_to_breakpoint "continuing to main"
+
+    delete_breakpoints
+
+    gdb_test "trace $::srcfile:$::line1" ".*"
+    gdb_test "trace $::srcfile:$::line2" ".*"
+    gdb_test "trace $::srcfile:$::line3" ".*"
+    gdb_test "trace $::srcfile:$::line4" ".*"
+
+    gdb_test "tvariable \$var1 = 1" ".*"
+    gdb_test "tvariable \$var2 = 2" ".*"
+    gdb_test "tvariable \$var3 = 3" ".*"
+    gdb_test "tvariable \$var4 = 4" ".*"
+
+    gdb_test "tstart" ".*"
+
+    gdb_test "tsave $tsave_filename" $tsave_regexp \
+	"save tracepoint information"
+
+    gdb_test "tstop" ".*"
+
+    gdb_test "disconnect" ".*" "disconnect after tstop"
+}
+
+# Shared code to start gdbreplay.  Restart GDB, then start gdbreplay using
+# LOGFILE.  Returns the result of calling gdbreplay_start.
+proc prepare_gdbreplay { logfile } {
+    clean_restart $::testfile
+
+    # Make sure we're disconnected, in case we're testing with an
+    # extended-remote board, therefore already connected.
+    gdb_test "disconnect" ".*" "initial disconnect"
+
+    gdb_test_no_output "set sysroot"
+
+    return [gdbreplay_start $logfile]
+}
+
+# Start gdbreplay using LOGFILE, connect and then run_test_core passing
+# TSAVE_REGEXP and TSAVE_FILENAME through.
+proc replay_tsave_test { logfile tsave_regexp tsave_filename } {
+    set res [prepare_gdbreplay $logfile]
+    lassign $res gdbserver_protocol gdbserver_gdbport
+
+    # Connect to gdbserver.
+    if {![gdb_target_cmd $gdbserver_protocol $gdbserver_gdbport] == 0} {
+	fail "couldn't connect to gdbreplay"
+	return
+    }
+
+    if {![gdb_target_supports_trace]} {
+	unsupported "target doesn't support trace"
+	return
+    }
+
+    run_test_core $tsave_regexp $tsave_filename
+}
+
+# Start gdbreplay using LOGFILE, try to connect, but we expect the
+# connection to fail and emit ADDITIONAL_CONNECTION_REGEXP.
+proc replay_reconnect_test { logfile additional_connection_regexp } {
+    set res [prepare_gdbreplay $logfile]
+    lassign $res gdbserver_protocol gdbserver_gdbport
+
+    # Connect to gdbserver, check for the expected error.
+    if {![gdb_target_cmd $gdbserver_protocol $gdbserver_gdbport \
+	      $additional_connection_regexp] == 0} {
+	fail "couldn't reconnect to gdbreplay"
+	return
+    }
+
+    gdb_test "disconnect" ".*" "disconnect after reconnection"
+}
+
+# Open a tfile target with the trace information in FILENAME.
+# EXPECTED_OUTPUT is the output from the 'target tfile ...' command.
+proc tfile_target_test { filename expected_output } {
+    clean_restart $::testfile
+
+    gdb_test "target tfile $filename" $expected_output \
+	"open trace file target"
+}
+
+# Start the inferior and record two remote logs for our interactions with
+# it.  The test creates some tracepoints and trace state variables, and then
+# saves them with a tsave command; the remote log for this is written to
+# TSAVE_LOGFILE.  Then GDB disconnects from the server and reconnects; the
+# remote log for the reconnection is written to RECONNECT_LOGFILE.
+#
+# TSAVE_LOGFILE is the full filename for where to write the GDB remote log
+# for the tsave part of the test.
+#
+# RECONNECT_LOGFILE is the full filename for where to write the GDB remote
+# log of the reconnection part of the test.
+#
+# TSAVE_FILENAME is the full filename for where tsave should write its
+# output.
+proc_with_prefix record_initial_logfiles { tsave_logfile reconnect_logfile \
+					       tsave_filename} {
+    clean_restart $::testfile
+
+    # Make sure we're disconnected, in case we're testing with an
+    # extended-remote board, therefore already connected.
+    gdb_test "disconnect" ".*"
+
+    gdb_test_no_output "set sysroot" \
+	"setting sysroot before starting gdbserver"
+
+    gdb_test_no_output "set remotelogfile $tsave_logfile" \
+	"setup remotelogfile"
+
+    global gdbserver_reconnect_p
+    save_vars { gdbserver_reconnect_p } {
+	set gdbserver_reconnect_p true
+	set res [gdbserver_start "--multi" $::binfile]
+	lassign $res gdbserver_protocol gdbserver_gdbport
+    }
+
+    if {![gdb_target_cmd $gdbserver_protocol $gdbserver_gdbport] == 0} {
+	unsupported "couldn't start gdbserver"
+	return false
+    }
+
+    if {![gdb_target_supports_trace]} {
+	unsupported "target doesn't support trace"
+	return false
+    }
+
+    run_test_core "^Trace data saved to file \[^\r\n\]+" $tsave_filename
+
+    # Delete breakpoints ahead of reconnecting.
+    delete_breakpoints
+
+    # At this point we've disconnected thanks to run_test_core.  Switch to
+    # the second remote log file and reconnect.  This will download the
+    # tracepoints and trace state variables.
+    gdb_test_no_output "set remotelogfile $reconnect_logfile" \
+	"setup second remotelogfile"
+    if {![gdb_target_cmd $gdbserver_protocol $gdbserver_gdbport] == 0} {
+	unsupported "couldn't reconnect to gdbserver"
+	return false
+    }
+
+    return true
+}
+
+# Return REPLACEMENT with substitutions applied.  CAPTURES is the list
+# returned by 'regexp -inline': element 0 is the full match, and element N
+# is the text matched by capture group N.
+#
+# Every $N in REPLACEMENT, where N is a decimal number, is replaced with
+# element N of CAPTURES.  If there is no element N, or capture group N did
+# not take part in the match, then $N is replaced with the empty string.
+# $0 is not supported, and is always replaced with the empty string.
+#
+# A backslash before a '$' escapes it, so \$ becomes a literal '$' in the
+# result, and \$N becomes $N with no substitution.  A backslash that is not
+# followed by a '$', and a '$' that is not followed by a digit, are copied
+# to the result unchanged.
+proc expand_replacement { replacement captures } {
+    set result ""
+    set start 0
+    # Find every '\$' and '$N' in REPLACEMENT.
+    foreach match [regexp -all -inline -indices {\\\$|\$[0-9]+} \
+		       $replacement] {
+	lassign $match match_start match_end
+
+	# Copy the text before this match unchanged.
+	append result [string range $replacement $start \
+			   [expr {$match_start - 1}]]
+
+	# TOKEN is the text that matched, either '\$' or '$N'.
+	set token [string range $replacement $match_start $match_end]
+	if { $token eq "\\\$" } {
+	    append result "\$"
+	} else {
+	    # Use 'scan' so that leading zeros are not treated as octal.
+	    scan [string range $token 1 end] %d idx
+	    if { $idx > 0 && $idx < [llength $captures] } {
+		append result [lindex $captures $idx]
+	    }
+	}
+
+	# Next time around the loop, handle the content after this match.
+	set start [expr {$match_end + 1}]
+    }
+
+    # Copy any remaining text after the last match.
+    append result [string range $replacement $start end]
+    return $result
+}
+
+# Copy FILE_IN to FILE_OUT.  Any line matching REGEX is replaced with
+# REPLACEMENT.  See expand_replacement for how $N (capture group N) and \$
+# (a literal '$') in REPLACEMENT are handled.
+proc replace_matching_line { file_in file_out regex replacement } {
+    set in_fh [open $file_in r]
+    set out_fh [open $file_out w]
+
+    set replacement_count 0
+
+    set err [catch {
+	while {[gets $in_fh line] >= 0} {
+	    set captures [regexp -inline -- $regex $line]
+	    if { [llength $captures] > 0 } {
+		set out_line [expand_replacement $replacement $captures]
+		incr replacement_count
+	    } else {
+		set out_line $line
+	    }
+	    puts $out_fh $out_line
+	}
+    } err_msg options]
+
+    close $in_fh
+    close $out_fh
+
+    if { $err } {
+	return -options $options $err_msg
+    }
+
+    if { $replacement_count == 0 } {
+	error "no lines in '$file_in' matched '$regex'"
+    }
+}
+
+# The procs below corrupt specific tracepoint and trace state variable
+# definitions.  The numbers they use come from the following:
+#
+#   - The 'gdb_breakpoint main' in run_test_core creates breakpoint 1, so
+#     the four tracepoints are numbered 2 to 5.
+#
+#   - gdbserver creates the trace state variable $trace_timestamp as
+#     number 1, so the variables $var1 to $var4 are numbered 2 to 5.
+#
+# Each proc corrupts a definition that is not the first one GDB reads, so
+# that GDB has already built up a list of definitions when it finds the
+# corrupted one.  It is this list that used to be leaked.
+#
+#   - gdbserver sends the tracepoints in the order T2 to T5, so T5 is the
+#     last tracepoint that GDB reads.
+#
+#   - gdbserver sends the trace state variables in the order 5 to 1, so 2
+#     is the second to last trace state variable that GDB reads.
+#
+#   - In the tsave file the trace state variables are written in the order
+#     1 to 5, and the tracepoints in the order T5 to T2, so 5 and T2 are the
+#     last definitions of each kind that GDB reads.
+#
+# Each reply in the remote log starts with a '$', so the replacement
+# strings write this as '\$' (see expand_replacement).
+
+# Change GOOD_LOGFILE to corrupt one of the qTsP packet replies (but not the
+# first).  Rerun the test, but now we expect the tsave to fail with an error
+# complaining about an invalid tracepoint packet.
+proc_with_prefix tsave_bad_tracepoint { good_logfile } {
+    # Create a corrupted logfile from GOOD_LOGFILE.
+    set remote_log [standard_output_file "tsave_bad_tracepoint.log"]
+    replace_matching_line $good_logfile $remote_log \
+	{r \$T5:([0-9a-f]+):E:0:0} {r \$T5:$1:X:0:0}
+
+    replay_tsave_test $remote_log \
+	"^bad tracepoint definition: T5:\[0-9a-f\]+:X:0:0" \
+	[standard_output_file "bad-tracepoint.tsave"]
+}
+
+# Change GOOD_LOGFILE to corrupt one of the qTsV packet replies (but not the
+# first).  Rerun the test, but now we expect the tsave to fail with an error
+# complaining about an invalid tsv packet.
+proc_with_prefix tsave_bad_tsv { good_logfile } {
+    # Create a corrupted logfile from GOOD_LOGFILE.
+    set remote_log [standard_output_file "tsave_bad_tsv.log"]
+    replace_matching_line $good_logfile $remote_log \
+	{r \$2:1:0:76617231} {r \$2,1,0,76617231}
+
+    replay_tsave_test $remote_log "^bad tsv definition: 2,1,0,76617231" \
+	[standard_output_file "bad-tsv.tsave"]
+}
+
+# Change GOOD_LOGFILE to corrupt one of the qTsP packet replies (but not the
+# first).  Rerun the test, but now we expect the 'target remote' to fail
+# with an error complaining about an invalid tracepoint packet.
+proc_with_prefix reconnect_bad_tracepoint { good_logfile } {
+    # Create a corrupted logfile from GOOD_LOGFILE.
+    set remote_log [standard_output_file "reconnect_bad_tracepoint.log"]
+    replace_matching_line $good_logfile $remote_log \
+	{r \$T5:([0-9a-f]+):E:0:0} {r \$T5:$1:X:0:0}
+
+    replay_reconnect_test $remote_log \
+	"bad tracepoint definition: T5:\[0-9a-f\]+:X:0:0"
+}
+
+# Change GOOD_LOGFILE to corrupt one of the qTsV packet replies (but not the
+# first).  Rerun the test, but now we expect the 'target remote' to fail
+# with an error complaining about an invalid tsv packet.
+proc_with_prefix reconnect_bad_tsv { good_logfile } {
+    # Create a corrupted logfile from GOOD_LOGFILE.
+    set remote_log [standard_output_file "reconnect_bad_tsv.log"]
+    replace_matching_line $good_logfile $remote_log \
+	{r \$2:1:0:76617231} {r \$2,1,0,76617231}
+
+    replay_reconnect_test $remote_log "bad tsv definition: 2,1,0,76617231"
+}
+
+# Change the saved trace file GOOD_TSAVE, corrupting one of the tracepoint
+# definitions (but not the first).  Open the trace file and expect to see an
+# error from GDB complaining about the corrupted tracepoint.
+proc_with_prefix tfile_target_bad_tracepoint { good_tsave } {
+    set bad_tsave [standard_output_file "tsave_bad_tracepoint.tsave"]
+    replace_matching_line $good_tsave $bad_tsave \
+	{tp T2:([0-9a-f]+):E:0:0} {tp T2:$1:X:0:0}
+
+    tfile_target_test $bad_tsave \
+	"^bad tracepoint definition: T2:\[0-9a-f\]+:X:0:0"
+}
+
+# Change the saved trace file GOOD_TSAVE, corrupting one of the trace state
+# variable definitions (but not the first).  Open the trace file and expect
+# to see an error from GDB complaining about the corrupted trace state
+# variable.
+proc_with_prefix tfile_target_bad_tsv { good_tsave } {
+    set bad_tsave [standard_output_file "tsave_bad_tsv.tsave"]
+    replace_matching_line $good_tsave $bad_tsave \
+	{tsv 5:4:0:76617234} {tsv 5,4,0,76617234}
+
+    tfile_target_test $bad_tsave \
+	"^bad tsv definition: 5,4,0,76617234"
+}
+
+# Run the tests.
+set remote_log_tsave [standard_output_file tsave_replay.log]
+set remote_log_reconnect [standard_output_file reconnect_replay.log]
+set tsave_filename [standard_output_file "initial.tsave"]
+
+if {![record_initial_logfiles $remote_log_tsave $remote_log_reconnect \
+	 $tsave_filename]} {
+    return
+}
+
+reconnect_bad_tracepoint $remote_log_reconnect
+reconnect_bad_tsv $remote_log_reconnect
+
+tsave_bad_tracepoint $remote_log_tsave
+tsave_bad_tsv $remote_log_tsave
+
+tfile_target_bad_tracepoint $tsave_filename
+tfile_target_bad_tsv $tsave_filename
