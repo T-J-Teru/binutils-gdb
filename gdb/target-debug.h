@@ -192,6 +192,16 @@ target_debug_print_std_vector_static_tracepoint_marker
 { return host_address_to_string (vec.data ()); }
 
 static std::string
+target_debug_print_uploaded_tp_list
+  (const uploaded_tp_list &uploaded_tps)
+{ return host_address_to_string (&uploaded_tps); }
+
+static std::string
+target_debug_print_uploaded_tsv_list
+  (const uploaded_tsv_list &uploaded_tsvs)
+{ return host_address_to_string (&uploaded_tsvs); }
+
+static std::string
 target_debug_print_const_target_desc_p (const target_desc *tdesc)
 { return host_address_to_string (tdesc); }
 
@@ -215,14 +225,6 @@ target_debug_print_tracepoint_p (tracepoint *tp)
 static std::string
 target_debug_print_uploaded_tp_p (uploaded_tp *tp)
 { return host_address_to_string (tp); }
-
-static std::string
-target_debug_print_uploaded_tp_pp (uploaded_tp **v)
-{ return host_address_to_string (*v); }
-
-static std::string
-target_debug_print_uploaded_tsv_pp (uploaded_tsv **tsv)
-{ return host_address_to_string (tsv); }
 
 static std::string
 target_debug_print_static_tracepoint_marker_p (static_tracepoint_marker *marker)

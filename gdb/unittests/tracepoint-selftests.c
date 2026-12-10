@@ -26,12 +26,11 @@
 namespace selftests {
 namespace tracepoint_tests {
 
-/* Run PARSE and assert that it throws a gdb_exception_error.  CLEANUP
-   always runs afterward.  */
+/* Run PARSE and assert that it throws a gdb_exception_error.  */
 
-template<typename Parse, typename Cleanup>
+template<typename Parse>
 static void
-expect_bad_definition (Parse parse, Cleanup cleanup)
+expect_bad_definition (Parse parse)
 {
   bool threw = false;
 
@@ -46,16 +45,6 @@ expect_bad_definition (Parse parse, Cleanup cleanup)
     }
 
   SELF_CHECK (threw);
-  cleanup ();
-}
-
-/* Like the two-argument overload, with a no-op cleanup.  */
-
-template<typename Parse>
-static void
-expect_bad_definition (Parse parse)
-{
-  expect_bad_definition (parse, [] () {});
 }
 
 /* Assert that LINE is rejected as a malformed static tracepoint marker
@@ -134,10 +123,12 @@ make_stale_tail_buffer (const char *prefix, const std::string &stale_hex)
 static void
 expect_bad_tsv_definition (const char *line)
 {
-  uploaded_tsv *utsvs = nullptr;
+  uploaded_tsv_list uploaded_tsvs;
 
-  expect_bad_definition ([&] () { parse_tsv_definition (line, &utsvs); },
-			 [&] () { free_uploaded_tsvs (&utsvs); });
+  expect_bad_definition ([&] ()
+    {
+      parse_tsv_definition (line, uploaded_tsvs);
+    });
 }
 
 /* Test parse_tsv_definition, including buffers with stale bytes after a
@@ -147,19 +138,19 @@ expect_bad_tsv_definition (const char *line)
 static void
 test_parse_tsv_definition ()
 {
-  uploaded_tsv *utsvs = nullptr;
-
   /* Well-formed definition: name hex-encodes "foo".  */
   {
+    uploaded_tsv_list uploaded_tsvs;
+
     const char *good = "1:0:0:666f6f";
 
-    parse_tsv_definition (good, &utsvs);
-    SELF_CHECK (utsvs != nullptr);
-    SELF_CHECK (utsvs->number == 1);
-    SELF_CHECK (utsvs->initial_value == 0);
-    SELF_CHECK (utsvs->builtin == 0);
-    SELF_CHECK (utsvs->name != nullptr && streq (utsvs->name, "foo"));
-    free_uploaded_tsvs (&utsvs);
+    parse_tsv_definition (good, uploaded_tsvs);
+    SELF_CHECK (uploaded_tsvs.size () == 1);
+    SELF_CHECK (uploaded_tsvs.front ().number == 1);
+    SELF_CHECK (uploaded_tsvs.front ().initial_value == 0);
+    SELF_CHECK (uploaded_tsvs.front ().builtin == 0);
+    SELF_CHECK (uploaded_tsvs.front ().name != nullptr
+		&& streq (uploaded_tsvs.front ().name.get (), "foo"));
   }
 
   /* Short stale tail.  Too small to overflow the old alloca buffer, but
@@ -185,10 +176,12 @@ test_parse_tsv_definition ()
 static void
 expect_bad_tracepoint_definition (const char *line)
 {
-  uploaded_tp *utps = nullptr;
+  uploaded_tp_list uploaded_tps;
 
-  expect_bad_definition ([&] () { parse_tracepoint_definition (line, &utps); },
-			 [&] () { free_uploaded_tps (&utps); });
+  expect_bad_definition ([&] ()
+    {
+      parse_tracepoint_definition (line, uploaded_tps);
+    });
 }
 
 /* Test parse_tracepoint_definition, including missing-colon rejects,
@@ -198,30 +191,28 @@ expect_bad_tracepoint_definition (const char *line)
 static void
 test_parse_tracepoint_definition ()
 {
-  uploaded_tp *utps = nullptr;
-
   /* Well-formed T definition: T<num>:<addr>:<E|D>:<step>:<pass>.  */
   {
+    uploaded_tp_list uploaded_tps;
     const char *good = "T1:0:E:0:0";
 
-    parse_tracepoint_definition (good, &utps);
-    SELF_CHECK (utps != nullptr);
-    SELF_CHECK (utps->number == 1);
-    SELF_CHECK (utps->addr == 0);
-    SELF_CHECK (utps->enabled);
-    SELF_CHECK (utps->step == 0);
-    SELF_CHECK (utps->pass == 0);
-    free_uploaded_tps (&utps);
+    parse_tracepoint_definition (good, uploaded_tps);
+    SELF_CHECK (uploaded_tps.size () == 1);
+    SELF_CHECK (uploaded_tps.front ().number == 1);
+    SELF_CHECK (uploaded_tps.front ().addr == 0);
+    SELF_CHECK (uploaded_tps.front ().enabled);
+    SELF_CHECK (uploaded_tps.front ().step == 0);
+    SELF_CHECK (uploaded_tps.front ().pass == 0);
   }
 
   /* Well-formed disabled T definition.  */
   {
+    uploaded_tp_list uploaded_tps;
     const char *good = "T1:0:D:0:0";
 
-    parse_tracepoint_definition (good, &utps);
-    SELF_CHECK (utps != nullptr);
-    SELF_CHECK (!utps->enabled);
-    free_uploaded_tps (&utps);
+    parse_tracepoint_definition (good, uploaded_tps);
+    SELF_CHECK (uploaded_tps.size () == 1);
+    SELF_CHECK (!uploaded_tps.front ().enabled);
   }
 
   expect_bad_tracepoint_definition ("T1");
@@ -234,13 +225,13 @@ test_parse_tracepoint_definition ()
   /* Well-formed T definition with an agent-expression condition.
      Encoded form is ...:X<len>,<hex>.  */
   {
+    uploaded_tp_list uploaded_tps;
     const char *good = "T1:0:E:0:0:X1,00";
 
-    parse_tracepoint_definition (good, &utps);
-    SELF_CHECK (utps != nullptr);
-    SELF_CHECK (utps->cond != nullptr
-		&& streq (utps->cond.get (), "00"));
-    free_uploaded_tps (&utps);
+    parse_tracepoint_definition (good, uploaded_tps);
+    SELF_CHECK (uploaded_tps.size () == 1);
+    SELF_CHECK (uploaded_tps.front ().cond != nullptr
+		&& streq (uploaded_tps.front ().cond.get (), "00"));
   }
 
   /* Missing comma after the X length.  */
@@ -250,15 +241,15 @@ test_parse_tracepoint_definition ()
   /* Well-formed Z definition: at-string hex-encodes "foo".
      Encoded form is Z<num>:<addr>:<srctype>:<start>:<len>:<hex>.  */
   {
+    uploaded_tp_list uploaded_tps;
     const char *good = "Z1:0:at:0:3:666f6f";
 
-    parse_tracepoint_definition (good, &utps);
-    SELF_CHECK (utps != nullptr);
-    SELF_CHECK (utps->number == 1);
-    SELF_CHECK (utps->addr == 0);
-    SELF_CHECK (utps->at_string != nullptr
-		&& streq (utps->at_string.get (), "foo"));
-    free_uploaded_tps (&utps);
+    parse_tracepoint_definition (good, uploaded_tps);
+    SELF_CHECK (uploaded_tps.size () == 1);
+    SELF_CHECK (uploaded_tps.front ().number == 1);
+    SELF_CHECK (uploaded_tps.front ().addr == 0);
+    SELF_CHECK (uploaded_tps.front ().at_string != nullptr
+		&& streq (uploaded_tps.front ().at_string.get (), "foo"));
   }
 
   expect_bad_tracepoint_definition ("Z1");
@@ -312,19 +303,141 @@ test_parse_tracepoint_status ()
 
   /* Also reachable via a V tracepoint definition piece.  */
   {
-    uploaded_tp *utps = nullptr;
+    uploaded_tp_list uploaded_tps;
 
-    parse_tracepoint_definition ("V1:0:5:a", &utps);
-    SELF_CHECK (utps != nullptr);
-    SELF_CHECK (utps->hit_count == 5);
-    SELF_CHECK (utps->traceframe_usage == 0xa);
-    free_uploaded_tps (&utps);
+    parse_tracepoint_definition ("V1:0:5:a", uploaded_tps);
+    SELF_CHECK (uploaded_tps.size () == 1);
+    SELF_CHECK (uploaded_tps.front ().hit_count == 5);
+    SELF_CHECK (uploaded_tps.front ().traceframe_usage == 0xa);
   }
 
   expect_bad_tracepoint_status ("5");
   expect_bad_tracepoint_status ("5a");
   expect_bad_tracepoint_definition ("V1:0:5");
   expect_bad_tracepoint_definition ("V1:0:5a");
+}
+
+/* Test get_uploaded_tp.  An entry with a matching number and address is
+   reused; anything else creates a new entry at the front of the list.  */
+
+static void
+test_get_uploaded_tp ()
+{
+  {
+    uploaded_tp_list uploaded_tps;
+
+    /* The first call creates a new entry.  */
+    uploaded_tp &utp = get_uploaded_tp (1, 0x100, uploaded_tps);
+    SELF_CHECK (uploaded_tps.size () == 1);
+    SELF_CHECK (&utp == &uploaded_tps.front ());
+    SELF_CHECK (utp.number == 1);
+    SELF_CHECK (utp.addr == 0x100);
+    utp.pass = 7;
+
+    /* The same number and address finds the existing entry, which is not
+       reset.  */
+    uploaded_tp &same_utp = get_uploaded_tp (1, 0x100, uploaded_tps);
+    SELF_CHECK (uploaded_tps.size () == 1);
+    SELF_CHECK (&same_utp == &uploaded_tps.front ());
+    SELF_CHECK (same_utp.pass == 7);
+
+    /* The same number at a different address is a different entry, and is
+       added at the front.  */
+    get_uploaded_tp (1, 0x200, uploaded_tps);
+    SELF_CHECK (uploaded_tps.size () == 2);
+    SELF_CHECK (uploaded_tps.front ().number == 1);
+    SELF_CHECK (uploaded_tps.front ().addr == 0x200);
+    SELF_CHECK (uploaded_tps.front ().pass == 0);
+    SELF_CHECK (uploaded_tps.back ().addr == 0x100);
+    SELF_CHECK (uploaded_tps.back ().pass == 7);
+
+    /* Adding an entry does not invalidate references to existing
+       entries.  */
+    SELF_CHECK (&utp == &uploaded_tps.back ());
+    SELF_CHECK (utp.pass == 7);
+
+    /* A different number at the same address is also a different entry.  */
+    get_uploaded_tp (2, 0x100, uploaded_tps);
+    SELF_CHECK (uploaded_tps.size () == 3);
+    SELF_CHECK (uploaded_tps.front ().number == 2);
+    SELF_CHECK (uploaded_tps.front ().addr == 0x100);
+
+    /* The original reference is still valid after a further addition.  */
+    SELF_CHECK (&utp == &uploaded_tps.back ());
+    SELF_CHECK (utp.pass == 7);
+  }
+
+  /* The pieces of a single tracepoint arrive as separate definitions, and
+     must all be merged into one entry.  */
+  {
+    uploaded_tp_list uploaded_tps;
+
+    parse_tracepoint_definition ("T1:100:E:0:0", uploaded_tps);
+    parse_tracepoint_definition ("A1:100:R04", uploaded_tps);
+    parse_tracepoint_definition ("Z1:100:at:0:3:666f6f", uploaded_tps);
+    parse_tracepoint_definition ("V1:100:5:a", uploaded_tps);
+    SELF_CHECK (uploaded_tps.size () == 1);
+    SELF_CHECK (uploaded_tps.front ().number == 1);
+    SELF_CHECK (uploaded_tps.front ().addr == 0x100);
+    SELF_CHECK (uploaded_tps.front ().enabled);
+    SELF_CHECK (uploaded_tps.front ().actions.size () == 1
+		&& streq (uploaded_tps.front ().actions.front ().get (), "R04"));
+    SELF_CHECK (uploaded_tps.front ().at_string != nullptr
+		&& streq (uploaded_tps.front ().at_string.get (), "foo"));
+    SELF_CHECK (uploaded_tps.front ().hit_count == 5);
+  }
+}
+
+/* Test get_uploaded_tsv.  An entry with a matching number is reused;
+   otherwise a new entry is created at the front of the list.  */
+
+static void
+test_get_uploaded_tsv ()
+{
+  {
+    uploaded_tsv_list uploaded_tsvs;
+
+    /* The first call creates an entry.  */
+    uploaded_tsv &utsv = get_uploaded_tsv (1, uploaded_tsvs);
+    SELF_CHECK (uploaded_tsvs.size () == 1);
+    SELF_CHECK (&utsv == &uploaded_tsvs.front ());
+    SELF_CHECK (utsv.number == 1);
+    utsv.initial_value = 5;
+
+    /* The same number finds the existing entry, which is not reset.  */
+    uploaded_tsv &same_utsv = get_uploaded_tsv (1, uploaded_tsvs);
+    SELF_CHECK (uploaded_tsvs.size () == 1);
+    SELF_CHECK (&same_utsv == &uploaded_tsvs.front ());
+    SELF_CHECK (same_utsv.initial_value == 5);
+
+    /* A different number creates a new entry at the front.  */
+    get_uploaded_tsv (2, uploaded_tsvs);
+    SELF_CHECK (uploaded_tsvs.size () == 2);
+    SELF_CHECK (uploaded_tsvs.front ().number == 2);
+    SELF_CHECK (uploaded_tsvs.front ().initial_value == 0);
+    SELF_CHECK (uploaded_tsvs.back ().number == 1);
+    SELF_CHECK (uploaded_tsvs.back ().initial_value == 5);
+
+    /* Adding an entry does not invalidate references to existing
+       entries.  */
+    SELF_CHECK (&utsv == &uploaded_tsvs.back ());
+    SELF_CHECK (utsv.initial_value == 5);
+  }
+
+  /* A second definition with the same number replaces the fields of the
+     existing entry, including the name.  */
+  {
+    uploaded_tsv_list uploaded_tsvs;
+
+    parse_tsv_definition ("1:0:0:666f6f", uploaded_tsvs);
+    parse_tsv_definition ("1:5:1:626172", uploaded_tsvs);
+    SELF_CHECK (uploaded_tsvs.size () == 1);
+    SELF_CHECK (uploaded_tsvs.front ().number == 1);
+    SELF_CHECK (uploaded_tsvs.front ().initial_value == 5);
+    SELF_CHECK (uploaded_tsvs.front ().builtin == 1);
+    SELF_CHECK (uploaded_tsvs.front ().name != nullptr
+		&& streq (uploaded_tsvs.front ().name.get (), "bar"));
+  }
 }
 
 } /* namespace tracepoint_tests */
@@ -344,4 +457,10 @@ INIT_GDB_FILE (tracepoint_selftests)
   selftests::register_test
     ("parse_tracepoint_status",
      selftests::tracepoint_tests::test_parse_tracepoint_status);
+  selftests::register_test
+    ("get_uploaded_tp",
+     selftests::tracepoint_tests::test_get_uploaded_tp);
+  selftests::register_test
+    ("get_uploaded_tsv",
+     selftests::tracepoint_tests::test_get_uploaded_tsv);
 }

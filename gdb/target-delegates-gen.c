@@ -149,8 +149,8 @@ struct dummy_target : public target_ops
   int trace_find (enum trace_find_type arg0, int arg1, CORE_ADDR arg2, CORE_ADDR arg3, int *arg4) override;
   bool get_trace_state_variable_value (int arg0, LONGEST *arg1) override;
   int save_trace_data (const char *arg0) override;
-  int upload_tracepoints (struct uploaded_tp **arg0) override;
-  int upload_trace_state_variables (struct uploaded_tsv **arg0) override;
+  uploaded_tp_list upload_tracepoints () override;
+  uploaded_tsv_list upload_trace_state_variables () override;
   LONGEST get_raw_trace_data (gdb_byte *arg0, ULONGEST arg1, LONGEST arg2) override;
   int get_min_fast_tracepoint_insn_len () override;
   void set_disconnected_tracing (int arg0) override;
@@ -329,8 +329,8 @@ struct debug_target : public target_ops
   int trace_find (enum trace_find_type arg0, int arg1, CORE_ADDR arg2, CORE_ADDR arg3, int *arg4) override;
   bool get_trace_state_variable_value (int arg0, LONGEST *arg1) override;
   int save_trace_data (const char *arg0) override;
-  int upload_tracepoints (struct uploaded_tp **arg0) override;
-  int upload_trace_state_variables (struct uploaded_tsv **arg0) override;
+  uploaded_tp_list upload_tracepoints () override;
+  uploaded_tsv_list upload_trace_state_variables () override;
   LONGEST get_raw_trace_data (gdb_byte *arg0, ULONGEST arg1, LONGEST arg2) override;
   int get_min_fast_tracepoint_insn_len () override;
   void set_disconnected_tracing (int arg0) override;
@@ -3230,53 +3230,51 @@ debug_target::save_trace_data (const char *arg0)
   return result;
 }
 
-int
-target_ops::upload_tracepoints (struct uploaded_tp **arg0)
+uploaded_tp_list
+target_ops::upload_tracepoints ()
 {
-  return this->beneath ()->upload_tracepoints (arg0);
+  return this->beneath ()->upload_tracepoints ();
 }
 
-int
-dummy_target::upload_tracepoints (struct uploaded_tp **arg0)
+uploaded_tp_list
+dummy_target::upload_tracepoints ()
 {
-  return 0;
+  return uploaded_tp_list ();
 }
 
-int
-debug_target::upload_tracepoints (struct uploaded_tp **arg0)
+uploaded_tp_list
+debug_target::upload_tracepoints ()
 {
   target_debug_printf_nofunc ("-> %s->upload_tracepoints (...)", this->beneath ()->shortname ());
-  int result
-    = this->beneath ()->upload_tracepoints (arg0);
-  target_debug_printf_nofunc ("<- %s->upload_tracepoints (%s) = %s",
+  uploaded_tp_list result
+    = this->beneath ()->upload_tracepoints ();
+  target_debug_printf_nofunc ("<- %s->upload_tracepoints () = %s",
 	      this->beneath ()->shortname (),
-	      target_debug_print_uploaded_tp_pp (arg0).c_str (),
-	      target_debug_print_int (result).c_str ());
+	      target_debug_print_uploaded_tp_list (result).c_str ());
   return result;
 }
 
-int
-target_ops::upload_trace_state_variables (struct uploaded_tsv **arg0)
+uploaded_tsv_list
+target_ops::upload_trace_state_variables ()
 {
-  return this->beneath ()->upload_trace_state_variables (arg0);
+  return this->beneath ()->upload_trace_state_variables ();
 }
 
-int
-dummy_target::upload_trace_state_variables (struct uploaded_tsv **arg0)
+uploaded_tsv_list
+dummy_target::upload_trace_state_variables ()
 {
-  return 0;
+  return uploaded_tsv_list ();
 }
 
-int
-debug_target::upload_trace_state_variables (struct uploaded_tsv **arg0)
+uploaded_tsv_list
+debug_target::upload_trace_state_variables ()
 {
   target_debug_printf_nofunc ("-> %s->upload_trace_state_variables (...)", this->beneath ()->shortname ());
-  int result
-    = this->beneath ()->upload_trace_state_variables (arg0);
-  target_debug_printf_nofunc ("<- %s->upload_trace_state_variables (%s) = %s",
+  uploaded_tsv_list result
+    = this->beneath ()->upload_trace_state_variables ();
+  target_debug_printf_nofunc ("<- %s->upload_trace_state_variables () = %s",
 	      this->beneath ()->shortname (),
-	      target_debug_print_uploaded_tsv_pp (arg0).c_str (),
-	      target_debug_print_int (result).c_str ());
+	      target_debug_print_uploaded_tsv_list (result).c_str ());
   return result;
 }
 

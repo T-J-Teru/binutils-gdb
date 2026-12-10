@@ -21,6 +21,7 @@
 
 #include "breakpoint.h"
 #include "memrange.h"
+#include "gdbsupport/owning_intrusive_list.h"
 
 #include <vector>
 #include <string>
@@ -166,7 +167,7 @@ extern const char *stop_reason_names[];
 
 /* Struct to collect random info about tracepoints on the target.  */
 
-struct uploaded_tp
+struct uploaded_tp : public intrusive_list_node<uploaded_tp>
 {
   int number = 0;
   enum bptype type = bp_none;
@@ -198,20 +199,20 @@ struct uploaded_tp
 
   /* The tracepoint's current traceframe usage.  */
   ULONGEST traceframe_usage = 0;
-
-  struct uploaded_tp *next = nullptr;
 };
 
 /* Struct recording info about trace state variables on the target.  */
 
-struct uploaded_tsv
+struct uploaded_tsv : public intrusive_list_node<uploaded_tsv>
 {
-  const char *name;
-  int number;
-  LONGEST initial_value;
-  int builtin;
-  struct uploaded_tsv *next;
+  gdb::unique_xmalloc_ptr<char> name;
+  int number = 0;
+  LONGEST initial_value = 0;
+  int builtin = 0;
 };
+
+using uploaded_tp_list = owning_intrusive_list<uploaded_tp>;
+using uploaded_tsv_list = owning_intrusive_list<uploaded_tsv>;
 
 /* Struct recording info about a target static tracepoint marker.  */
 
@@ -369,20 +370,81 @@ extern void parse_trace_status (const char *line, struct trace_status *ts);
 extern void parse_tracepoint_status (const char *p, tracepoint *tp,
 				     struct uploaded_tp *utp);
 
-extern void parse_tracepoint_definition (const char *line,
-					 struct uploaded_tp **utpp);
-extern void parse_tsv_definition (const char *line, struct uploaded_tsv **utsvp);
+/* Given a LINE of text defining a part of a tracepoint, parse it into an
+   "uploaded tracepoint", placing the result in UPLOADED_TPS.  */
 
-extern struct uploaded_tp *get_uploaded_tp (int num, ULONGEST addr,
-					    struct uploaded_tp **utpp);
-extern void free_uploaded_tps (struct uploaded_tp **utpp);
+extern void parse_tracepoint_definition
+  (const char *line, uploaded_tp_list &uploaded_tps);
 
-extern struct uploaded_tsv *get_uploaded_tsv (int num,
-					      struct uploaded_tsv **utsvp);
-extern void free_uploaded_tsvs (struct uploaded_tsv **utsvp);
-extern struct tracepoint *create_tracepoint_from_upload (struct uploaded_tp *utp);
-extern void merge_uploaded_tracepoints (struct uploaded_tp **utpp);
-extern void merge_uploaded_trace_state_variables (struct uploaded_tsv **utsvp);
+/* Convert a textual description of a trace state variable, LINE, into an
+   uploaded_tsv, placing the result in UPLOADED_TSVS.  */
+
+extern void parse_tsv_definition
+  (const char *line, uploaded_tsv_list &uploaded_tsvs);
+
+/* Given a tracepoint number NUM and an address ADDR, return a reference to
+   an uploaded tracepoint with those details, creating a new entry in
+   UPLOADED_TPS if necessary.  Before creating a new object, UPLOADED_TPS
+   will be searched for matching entries.
+
+   New entries are added to the front of UPLOADED_TPS in order to maintain
+   the ordering that GDB has always used.  Changing this would alter the
+   numbering of tracepoints downloaded from a server at connection time.
+
+   The reference returned from this function remains valid for as long as
+   the entry is in UPLOADED_TPS; adding further entries does not affect
+   it.  */
+
+extern struct uploaded_tp &get_uploaded_tp
+  (int num, ULONGEST addr, uploaded_tp_list &uploaded_tps);
+
+/* Given a trace state variable number NUM, return a reference to an
+   uploaded_tsv with that number.  If an object with that number already
+   exists in UPLOADED_TSVS then a reference to the existing object is
+   returned, otherwise a new object is added to the front of UPLOADED_TSVS
+   and a reference to the new object is returned.
+
+   New entries are added to the front of UPLOADED_TSVS in order to maintain
+   the ordering that GDB has always used.  The numbers of uploaded trace
+   state variables come from the target, so changing this would not renumber
+   them.  It would, however, change the order in which any new variables are
+   created when UPLOADED_TSVS is merged, which is the order that 'info
+   tvariables' lists them.  It would also change the order in which 'tsave'
+   writes trace state variables to a trace file.  It is not clear if
+   changing these things would be disruptive to users or not, but
+   maintaining the old behaviour is easy enough, so that's what we do.
+
+   The reference returned from this function remains valid for as long as
+   the entry is in UPLOADED_TSVS; adding further entries does not affect
+   it.  */
+
+extern struct uploaded_tsv &get_uploaded_tsv
+  (int num, uploaded_tsv_list &uploaded_tsvs);
+
+/* Given UTP, information about a tracepoint as recorded on a target (which
+   can be either a live system or a trace file), attempt to create an
+   equivalent GDB tracepoint.  This is not a reliable process, since the
+   target does not necessarily have all the information used when the
+   tracepoint was originally defined.
+
+   Returns the newly created tracepoint, or nullptr if a tracepoint couldn't
+   be created.  */
+
+extern struct tracepoint *create_tracepoint_from_upload
+  (const uploaded_tp &utp);
+
+/* Given UPLOADED_TPS, a list of tracepoints uploaded from a target, attempt
+   to match them up with existing tracepoints, and create new ones if not
+   found.  */
+
+extern void merge_uploaded_tracepoints
+  (const uploaded_tp_list &uploaded_tps);
+
+/* Given UPLOADED_TSVS, a list of uploaded trace state variables, try to
+   match them up with existing variables, or create additional ones.  */
+
+extern void merge_uploaded_trace_state_variables
+  (const uploaded_tsv_list &uploaded_tsvs);
 
 extern void query_if_trace_running (int from_tty);
 extern void disconnect_tracing (void);

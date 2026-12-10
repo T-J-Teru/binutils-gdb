@@ -230,10 +230,11 @@ tfile_write_uploaded_tsv (struct trace_file_writer *self,
   struct tfile_trace_file_writer *writer
     = (struct tfile_trace_file_writer *) self;
 
-  if (utsv->name)
+  if (utsv->name != nullptr)
     {
-      buf.reset ((char *) xmalloc (strlen (utsv->name) * 2 + 1));
-      bin2hex ((gdb_byte *) (utsv->name), buf.get (), strlen (utsv->name));
+      buf.reset ((char *) xmalloc (strlen (utsv->name.get ()) * 2 + 1));
+      bin2hex ((gdb_byte *) (utsv->name.get ()), buf.get (),
+	       strlen (utsv->name.get ()));
     }
 
   fprintf (writer->fp, "tsv %x:%s:%x:%s\n",
@@ -426,8 +427,8 @@ static std::string trace_tdesc;
 
 static void tfile_append_tdesc_line (const char *line);
 static void tfile_interp_line (const char *line,
-			       struct uploaded_tp **utpp,
-			       struct uploaded_tsv **utsvp);
+			       uploaded_tp_list &uploaded_tps,
+			       uploaded_tsv_list &uploaded_tsvs);
 
 /* Read SIZE bytes into READBUF from the trace frame, starting at
    TRACE_FD's current position.  Note that this call `read'
@@ -459,15 +460,9 @@ tfile_target_open (const char *arg, int from_tty)
   gdb_byte byte;
   int bytes, i;
   struct trace_status *ts;
-  struct uploaded_tp *uploaded_tps = NULL;
-  struct uploaded_tsv *uploaded_tsvs = NULL;
 
-  /* Ensure UPLOADED_TPS and UPLOADED_TSVS are freed even on an exception
-     exit path.  Normally these are freed and reset to nullptr by the calls
-     to merge_uploaded_trace* at the end of this function.  Calling the
-     free_uploaded_* functions with a NULL pointer is safe.  */
-  SCOPE_EXIT { free_uploaded_tps (&uploaded_tps); };
-  SCOPE_EXIT { free_uploaded_tsvs (&uploaded_tsvs); };
+  uploaded_tp_list uploaded_tps;
+  uploaded_tsv_list uploaded_tsvs;
 
   target_preopen (from_tty);
   std::string filename = extract_single_filename_arg (arg);
@@ -533,7 +528,7 @@ tfile_target_open (const char *arg, int from_tty)
 		break;
 	      linebuf[i] = '\0';
 	      i = 0;
-	      tfile_interp_line (linebuf, &uploaded_tps, &uploaded_tsvs);
+	      tfile_interp_line (linebuf, uploaded_tps, uploaded_tsvs);
 	    }
 	  else
 	    linebuf[i++] = byte;
@@ -571,19 +566,22 @@ tfile_target_open (const char *arg, int from_tty)
 
   /* Get trace state variables first, they may be checked when parsing
      uploaded commands.  */
-  merge_uploaded_trace_state_variables (&uploaded_tsvs);
+  merge_uploaded_trace_state_variables (uploaded_tsvs);
 
-  merge_uploaded_tracepoints (&uploaded_tps);
+  merge_uploaded_tracepoints (uploaded_tps);
 
   post_create_inferior (from_tty, true);
 }
 
-/* Interpret the given line from the definitions part of the trace
-   file.  */
+/* Interpret the given LINE from the definitions part of the trace file.  If
+   the line is a tracepoint then the parsed tracepoint is either added to
+   UPLOADED_TPS, or an existing tracepoint entry is updated.  If the line is
+   a trace state variable then the parsed variable is added to
+   UPLOADED_TSVS, or an existing entry is updated.  */
 
 static void
-tfile_interp_line (const char *line, struct uploaded_tp **utpp,
-		   struct uploaded_tsv **utsvp)
+tfile_interp_line (const char *line, uploaded_tp_list &uploaded_tps,
+		   uploaded_tsv_list &uploaded_tsvs)
 {
   const char *p = line;
 
@@ -600,12 +598,12 @@ tfile_interp_line (const char *line, struct uploaded_tp **utpp,
   else if (startswith (p, "tp "))
     {
       p += strlen ("tp ");
-      parse_tracepoint_definition (p, utpp);
+      parse_tracepoint_definition (p, uploaded_tps);
     }
   else if (startswith (p, "tsv "))
     {
       p += strlen ("tsv ");
-      parse_tsv_definition (p, utsvp);
+      parse_tsv_definition (p, uploaded_tsvs);
     }
   else if (startswith (p, "tdesc "))
     {

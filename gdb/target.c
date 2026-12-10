@@ -679,18 +679,18 @@ target_save_trace_data (const char *filename)
   return current_inferior ()->top_target ()->save_trace_data (filename);
 }
 
-int
-target_upload_tracepoints (uploaded_tp **utpp)
+uploaded_tp_list
+target_upload_tracepoints ()
 {
-  return current_inferior ()->top_target ()->upload_tracepoints (utpp);
+  return current_inferior ()->top_target ()->upload_tracepoints ();
 }
 
-int
-target_upload_trace_state_variables (uploaded_tsv **utsvp)
+uploaded_tsv_list
+target_upload_trace_state_variables ()
 {
   target_ops *target = current_inferior ()->top_target ();
 
-  return target->upload_trace_state_variables (utsvp);
+  return target->upload_trace_state_variables ();
 }
 
 LONGEST

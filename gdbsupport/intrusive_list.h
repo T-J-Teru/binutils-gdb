@@ -402,6 +402,11 @@ public:
     unlink_element (*m_back);
   }
 
+  /* The number of items in this list.  This is O(n), so avoid calling this
+     on a hot path if possible.  */
+  size_type size () const
+  { return std::distance (this->begin (), this->end ()); }
+
 private:
   /* Push ELEM in the list, knowing the list is empty.  */
   iterator push_empty (reference elem) noexcept

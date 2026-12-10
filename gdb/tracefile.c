@@ -65,12 +65,6 @@ trace_save (const char *filename, struct trace_file_writer *writer,
 	    int target_does_save)
 {
   struct trace_status *ts = current_trace_status ();
-  struct uploaded_tp *uploaded_tps = NULL, *utp;
-  struct uploaded_tsv *uploaded_tsvs = NULL, *utsv;
-
-  /* Ensure these are cleaned up on an exception.  */
-  SCOPE_EXIT { free_uploaded_tsvs (&uploaded_tsvs); };
-  SCOPE_EXIT { free_uploaded_tps (&uploaded_tps); };
 
   ULONGEST offset = 0;
 #define MAX_TRACE_UPLOAD 2000
@@ -118,18 +112,19 @@ trace_save (const char *filename, struct trace_file_writer *writer,
   /* Get trace state variables first, they may be checked when parsing
      uploaded commands.  */
 
-  target_upload_trace_state_variables (&uploaded_tsvs);
+  uploaded_tsv_list uploaded_tsvs
+    = target_upload_trace_state_variables ();
 
-  for (utsv = uploaded_tsvs; utsv; utsv = utsv->next)
-    writer->ops->write_uploaded_tsv (writer, utsv);
+  for (uploaded_tsv &utsv : uploaded_tsvs)
+    writer->ops->write_uploaded_tsv (writer, &utsv);
 
-  target_upload_tracepoints (&uploaded_tps);
+  uploaded_tp_list uploaded_tps = target_upload_tracepoints ();
 
-  for (utp = uploaded_tps; utp; utp = utp->next)
-    target_get_tracepoint_status (NULL, utp);
+  for (uploaded_tp &utp : uploaded_tps)
+    target_get_tracepoint_status (nullptr, &utp);
 
-  for (utp = uploaded_tps; utp; utp = utp->next)
-    writer->ops->write_uploaded_tp (writer, utp);
+  for (uploaded_tp &utp : uploaded_tps)
+    writer->ops->write_uploaded_tp (writer, &utp);
 
   /* Mark the end of the definition section.  */
   writer->ops->write_definition_end (writer);

@@ -1105,11 +1105,11 @@ struct target_ops
     virtual int save_trace_data (const char *filename)
       TARGET_DEFAULT_NORETURN (tcomplain ());
 
-    virtual int upload_tracepoints (struct uploaded_tp **utpp)
-      TARGET_DEFAULT_RETURN (0);
+    virtual uploaded_tp_list upload_tracepoints ()
+      TARGET_DEFAULT_RETURN (uploaded_tp_list ());
 
-    virtual int upload_trace_state_variables (struct uploaded_tsv **utsvp)
-      TARGET_DEFAULT_RETURN (0);
+    virtual uploaded_tsv_list upload_trace_state_variables ()
+      TARGET_DEFAULT_RETURN (uploaded_tsv_list ());
 
     virtual LONGEST get_raw_trace_data (gdb_byte *buf,
 					ULONGEST offset, LONGEST len)
@@ -2372,9 +2372,9 @@ extern bool target_get_trace_state_variable_value (int tsv, LONGEST *val);
 
 extern int target_save_trace_data (const char *filename);
 
-extern int target_upload_tracepoints (uploaded_tp **utpp);
+extern uploaded_tp_list target_upload_tracepoints ();
 
-extern int target_upload_trace_state_variables (uploaded_tsv **utsvp);
+extern uploaded_tsv_list target_upload_trace_state_variables ();
 
 extern LONGEST target_get_raw_trace_data (gdb_byte *buf, ULONGEST offset,
 					  LONGEST len);

@@ -2936,72 +2936,40 @@ scoped_restore_current_traceframe::scoped_restore_current_traceframe ()
 : m_traceframe_number (traceframe_number)
 {}
 
-/* Given a number and address, return an uploaded tracepoint with that
-   number, creating if necessary.  */
+/* See tracepoint.h.  */
 
-struct uploaded_tp *
-get_uploaded_tp (int num, ULONGEST addr, struct uploaded_tp **utpp)
+uploaded_tp &
+get_uploaded_tp (int num, ULONGEST addr, uploaded_tp_list &uploaded_tps)
 {
-  struct uploaded_tp *utp;
-
-  for (utp = *utpp; utp; utp = utp->next)
-    if (utp->number == num && utp->addr == addr)
+  for (uploaded_tp &utp : uploaded_tps)
+    if (utp.number == num && utp.addr == addr)
       return utp;
 
-  utp = new uploaded_tp;
-  utp->number = num;
-  utp->addr = addr;
-  utp->next = *utpp;
-  *utpp = utp;
+  /* Insert at the front to keep the historical ordering.  Changing this
+     would renumber tracepoints downloaded from a remote target at
+     connection time.  */
+  uploaded_tp &utp = uploaded_tps.emplace_front ();
+  utp.number = num;
+  utp.addr = addr;
 
   return utp;
 }
 
-void
-free_uploaded_tps (struct uploaded_tp **utpp)
+/* See tracepoint.h.  */
+
+uploaded_tsv &
+get_uploaded_tsv (int num, uploaded_tsv_list &uploaded_tsvs)
 {
-  struct uploaded_tp *next_one;
-
-  while (*utpp)
-    {
-      next_one = (*utpp)->next;
-      delete *utpp;
-      *utpp = next_one;
-    }
-}
-
-/* Given a number and address, return an uploaded tracepoint with that
-   number, creating if necessary.  */
-
-struct uploaded_tsv *
-get_uploaded_tsv (int num, struct uploaded_tsv **utsvp)
-{
-  struct uploaded_tsv *utsv;
-
-  for (utsv = *utsvp; utsv; utsv = utsv->next)
-    if (utsv->number == num)
+  for (uploaded_tsv &utsv : uploaded_tsvs)
+    if (utsv.number == num)
       return utsv;
 
-  utsv = XCNEW (struct uploaded_tsv);
-  utsv->number = num;
-  utsv->next = *utsvp;
-  *utsvp = utsv;
+  /* Insert at the front to keep the historical ordering.  See the comment
+     on this function in tracepoint.h for what this ordering affects.  */
+  uploaded_tsv &utsv = uploaded_tsvs.emplace_front ();
+  utsv.number = num;
 
   return utsv;
-}
-
-void
-free_uploaded_tsvs (struct uploaded_tsv **utsvp)
-{
-  struct uploaded_tsv *next_one;
-
-  while (*utsvp)
-    {
-      next_one = (*utsvp)->next;
-      xfree (const_cast<char *> ((*utsvp)->name));
-      xfree (*utsvp);
-      *utsvp = next_one;
-    }
 }
 
 /* FIXME this function is heuristic and will miss the cases where the
@@ -3023,7 +2991,7 @@ cond_string_is_same (char *str1, char *str2)
    next trace run.  Return the location of matched tracepoint.  */
 
 static struct bp_location *
-find_matching_tracepoint_location (struct uploaded_tp *utp)
+find_matching_tracepoint_location (const struct uploaded_tp *utp)
 {
   for (breakpoint &b : all_tracepoints ())
     {
@@ -3046,45 +3014,40 @@ find_matching_tracepoint_location (struct uploaded_tp *utp)
   return NULL;
 }
 
-/* Given a list of tracepoints uploaded from a target, attempt to
-   match them up with existing tracepoints, and create new ones if not
-   found.  */
+/* See tracepoint.h.  */
 
 void
-merge_uploaded_tracepoints (struct uploaded_tp **uploaded_tps)
+merge_uploaded_tracepoints (const uploaded_tp_list &uploaded_tps)
 {
-  struct uploaded_tp *utp;
   /* A set of tracepoints which are modified.  */
   std::vector<breakpoint *> modified_tp;
 
   /* Look for GDB tracepoints that match up with our uploaded versions.  */
-  for (utp = *uploaded_tps; utp; utp = utp->next)
+  for (const struct uploaded_tp &utp : uploaded_tps)
     {
-      struct bp_location *loc;
-      struct tracepoint *t;
+      struct tracepoint *t = nullptr;
 
-      loc = find_matching_tracepoint_location (utp);
-      if (loc)
+      struct bp_location *loc = find_matching_tracepoint_location (&utp);
+      if (loc != nullptr)
 	{
-	  int found = 0;
-
 	  /* Mark this location as already inserted.  */
 	  loc->inserted = 1;
 	  t = gdb::checked_static_cast<tracepoint *> (loc->owner);
 	  gdb_printf (_("Assuming tracepoint %d is same "
 			"as target's tracepoint %d at %s.\n"),
-		      loc->owner->number, utp->number,
-		      paddress (loc->gdbarch, utp->addr));
+		      loc->owner->number, utp.number,
+		      paddress (loc->gdbarch, utp.addr));
 
 	  /* The tracepoint LOC->owner was modified (the location LOC
 	     was marked as inserted in the target).  Save it in
 	     MODIFIED_TP if not there yet.  The 'breakpoint-modified'
 	     observers will be notified later once for each tracepoint
 	     saved in MODIFIED_TP.  */
+	  bool found = false;
 	  for (breakpoint *b : modified_tp)
 	    if (b == loc->owner)
 	      {
-		found = 1;
+		found = true;
 		break;
 	      }
 	  if (!found)
@@ -3093,55 +3056,53 @@ merge_uploaded_tracepoints (struct uploaded_tp **uploaded_tps)
       else
 	{
 	  t = create_tracepoint_from_upload (utp);
-	  if (t)
+	  if (t != nullptr)
 	    gdb_printf (_("Created tracepoint %d for "
 			  "target's tracepoint %d at %s.\n"),
-			t->number, utp->number,
-			paddress (get_current_arch (), utp->addr));
+			t->number, utp.number,
+			paddress (get_current_arch (), utp.addr));
 	  else
 	    gdb_printf (_("Failed to create tracepoint for target's "
 			  "tracepoint %d at %s, skipping it.\n"),
-			utp->number,
-			paddress (get_current_arch (), utp->addr));
+			utp.number,
+			paddress (get_current_arch (), utp.addr));
 	}
       /* Whether found or created, record the number used by the
 	 target, to help with mapping target tracepoints back to their
 	 counterparts here.  */
-      if (t)
-	t->number_on_target = utp->number;
+      if (t != nullptr)
+	t->number_on_target = utp.number;
     }
 
   /* Notify 'breakpoint-modified' observer that at least one of B's
      locations was changed.  */
   for (breakpoint *b : modified_tp)
     notify_breakpoint_modified (b);
-
-  free_uploaded_tps (uploaded_tps);
 }
 
 /* Trace state variables don't have much to identify them beyond their
    name, so just use that to detect matches.  */
 
 static struct trace_state_variable *
-find_matching_tsv (struct uploaded_tsv *utsv)
+find_matching_tsv (const uploaded_tsv *utsv)
 {
-  if (!utsv->name)
-    return NULL;
+  if (utsv->name == nullptr)
+    return nullptr;
 
-  return find_trace_state_variable (utsv->name);
+  return find_trace_state_variable (utsv->name.get ());
 }
 
 static struct trace_state_variable *
-create_tsv_from_upload (struct uploaded_tsv *utsv)
+create_tsv_from_upload (const uploaded_tsv *utsv)
 {
   const char *namebase;
   std::string buf;
   int try_num = 0;
   struct trace_state_variable *tsv;
 
-  if (utsv->name)
+  if (utsv->name != nullptr)
     {
-      namebase = utsv->name;
+      namebase = utsv->name.get ();
       buf = namebase;
     }
   else
@@ -3165,45 +3126,41 @@ create_tsv_from_upload (struct uploaded_tsv *utsv)
   return tsv;
 }
 
-/* Given a list of uploaded trace state variables, try to match them
-   up with existing variables, or create additional ones.  */
+/* See tracepoint.h.  */
 
 void
-merge_uploaded_trace_state_variables (struct uploaded_tsv **uploaded_tsvs)
+merge_uploaded_trace_state_variables (const uploaded_tsv_list &uploaded_tsvs)
 {
-  struct uploaded_tsv *utsv;
-  int highest;
-
   /* Most likely some numbers will have to be reassigned as part of
      the merge, so clear them all in anticipation.  */
   for (trace_state_variable &tsv : tvariables)
     tsv.number = 0;
 
-  for (utsv = *uploaded_tsvs; utsv; utsv = utsv->next)
+  for (const uploaded_tsv &utsv : uploaded_tsvs)
     {
-      struct trace_state_variable *tsv = find_matching_tsv (utsv);
-      if (tsv)
+      struct trace_state_variable *tsv = find_matching_tsv (&utsv);
+      if (tsv != nullptr)
 	{
 	  if (info_verbose)
 	    gdb_printf (_("Assuming trace state variable $%s "
 			  "is same as target's variable %d.\n"),
-			tsv->name.c_str (), utsv->number);
+			tsv->name.c_str (), utsv.number);
 	}
       else
 	{
-	  tsv = create_tsv_from_upload (utsv);
+	  tsv = create_tsv_from_upload (&utsv);
 	  if (info_verbose)
 	    gdb_printf (_("Created trace state variable "
 			  "$%s for target's variable %d.\n"),
-			tsv->name.c_str (), utsv->number);
+			tsv->name.c_str (), utsv.number);
 	}
       /* Give precedence to numberings that come from the target.  */
-      if (tsv)
-	tsv->number = utsv->number;
+      if (tsv != nullptr)
+	tsv->number = utsv.number;
     }
 
   /* Renumber everything that didn't get a target-assigned number.  */
-  highest = 0;
+  int highest = 0;
   for (const trace_state_variable &tsv : tvariables)
     highest = std::max (tsv.number, highest);
 
@@ -3211,8 +3168,6 @@ merge_uploaded_trace_state_variables (struct uploaded_tsv **uploaded_tsvs)
   for (trace_state_variable &tsv : tvariables)
     if (tsv.number == 0)
       tsv.number = highest++;
-
-  free_uploaded_tsvs (uploaded_tsvs);
 }
 
 /* Parse the part of trace status syntax that is shared between
@@ -3428,11 +3383,10 @@ parse_tracepoint_status (const char *p, tracepoint *tp,
   /* Ignore any extra, allowing for future extensions.  */
 }
 
-/* Given a line of text defining a part of a tracepoint, parse it into
-   an "uploaded tracepoint".  */
+/* See tracepoint.h.  */
 
 void
-parse_tracepoint_definition (const char *line, struct uploaded_tp **utpp)
+parse_tracepoint_definition (const char *line, uploaded_tp_list &uploaded_tps)
 {
   const char *p;
   char piece;
@@ -3440,7 +3394,6 @@ parse_tracepoint_definition (const char *line, struct uploaded_tp **utpp)
   int enabled;
   enum bptype type;
   const char *srctype;
-  struct uploaded_tp *utp = NULL;
 
   auto require = [&] (const char *q, char sep = ':') -> const char *
     {
@@ -3495,27 +3448,27 @@ parse_tracepoint_definition (const char *line, struct uploaded_tp **utpp)
 	    warning (_("Unrecognized char '%c' in tracepoint "
 		       "definition, skipping rest"), *p);
 	}
-      utp = get_uploaded_tp (num, addr, utpp);
-      utp->type = type;
-      utp->enabled = enabled;
-      utp->step = step;
-      utp->pass = pass;
-      utp->cond = std::move (cond);
+      uploaded_tp &utp = get_uploaded_tp (num, addr, uploaded_tps);
+      utp.type = type;
+      utp.enabled = enabled;
+      utp.step = step;
+      utp.pass = pass;
+      utp.cond = std::move (cond);
     }
   else if (piece == 'A')
     {
-      utp = get_uploaded_tp (num, addr, utpp);
-      utp->actions.emplace_back (xstrdup (p));
+      uploaded_tp &utp = get_uploaded_tp (num, addr, uploaded_tps);
+      utp.actions.emplace_back (xstrdup (p));
     }
   else if (piece == 'S')
     {
-      utp = get_uploaded_tp (num, addr, utpp);
-      utp->step_actions.emplace_back (xstrdup (p));
+      uploaded_tp &utp = get_uploaded_tp (num, addr, uploaded_tps);
+      utp.step_actions.emplace_back (xstrdup (p));
     }
   else if (piece == 'Z')
     {
       /* Parse a chunk of source form definition.  */
-      utp = get_uploaded_tp (num, addr, utpp);
+      uploaded_tp &utp = get_uploaded_tp (num, addr, uploaded_tps);
       srctype = p;
       p = require (strchr (p, ':'));
       p = unpack_varlen_hex (p, &start);
@@ -3526,17 +3479,17 @@ parse_tracepoint_definition (const char *line, struct uploaded_tp **utpp)
       std::string decoded = hex2str (p);
 
       if (startswith (srctype, "at:"))
-	utp->at_string = make_unique_xstrdup (decoded.c_str ());
+	utp.at_string = make_unique_xstrdup (decoded.c_str ());
       else if (startswith (srctype, "cond:"))
-	utp->cond_string = make_unique_xstrdup (decoded.c_str ());
+	utp.cond_string = make_unique_xstrdup (decoded.c_str ());
       else if (startswith (srctype, "cmd:"))
-	utp->cmd_strings.emplace_back (xstrdup (decoded.c_str ()));
+	utp.cmd_strings.emplace_back (xstrdup (decoded.c_str ()));
     }
   else if (piece == 'V')
     {
-      utp = get_uploaded_tp (num, addr, utpp);
+      uploaded_tp &utp = get_uploaded_tp (num, addr, uploaded_tps);
 
-      parse_tracepoint_status (p, NULL, utp);
+      parse_tracepoint_status (p, nullptr, &utp);
     }
   else
     {
@@ -3546,15 +3499,13 @@ parse_tracepoint_definition (const char *line, struct uploaded_tp **utpp)
     }
 }
 
-/* Convert a textual description of a trace state variable into an
-   uploaded object.  */
+/* See tracepoint.h.  */
 
 void
-parse_tsv_definition (const char *line, struct uploaded_tsv **utsvp)
+parse_tsv_definition (const char *line, uploaded_tsv_list &uploaded_tsvs)
 {
   const char *p;
   ULONGEST num, initval, builtin;
-  struct uploaded_tsv *utsv = NULL;
 
   auto require = [&] (const char *q, char sep = ':') -> const char *
     {
@@ -3569,10 +3520,10 @@ parse_tsv_definition (const char *line, struct uploaded_tsv **utsvp)
   p = unpack_varlen_hex (p, &builtin);
   p = require (p);
 
-  utsv = get_uploaded_tsv (num, utsvp);
-  utsv->initial_value = initval;
-  utsv->builtin = builtin;
-  utsv->name = xstrdup (hex2str (p).c_str ());
+  uploaded_tsv &utsv = get_uploaded_tsv (num, uploaded_tsvs);
+  utsv.initial_value = initval;
+  utsv.builtin = builtin;
+  utsv.name = make_unique_xstrdup (hex2str (p).c_str ());
 }
 
 /* Given a line of text defining a static tracepoint marker, parse it

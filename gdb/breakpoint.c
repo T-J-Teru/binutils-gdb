@@ -14647,10 +14647,10 @@ strace_command (const char *arg, int from_tty)
 		     0 /* internal */, 0);
 }
 
-/* Set up a fake reader function that gets command lines from a linked
-   list that was acquired during tracepoint uploading.  */
+/* Set up a fake reader function that gets command lines from within
+   THIS_UTP, that was acquired during tracepoint uploading.  */
 
-static struct uploaded_tp *this_utp;
+static const struct uploaded_tp *this_utp;
 static int next_cmd;
 
 static const char *
@@ -14667,21 +14667,17 @@ read_uploaded_action (std::string &buffer)
   return rslt;
 }
 
-/* Given information about a tracepoint as recorded on a target (which
-   can be either a live system or a trace file), attempt to create an
-   equivalent GDB tracepoint.  This is not a reliable process, since
-   the target does not necessarily have all the information used when
-   the tracepoint was originally defined.  */
+/* See tracepoint.h.  */
 
 struct tracepoint *
-create_tracepoint_from_upload (struct uploaded_tp *utp)
+create_tracepoint_from_upload (const uploaded_tp &utp)
 {
   const char *addr_str;
   char small_buf[100];
   struct tracepoint *tp;
 
-  if (utp->at_string)
-    addr_str = utp->at_string.get ();
+  if (utp.at_string != nullptr)
+    addr_str = utp.at_string.get ();
   else
     {
       /* In the absence of a source location, fall back to raw
@@ -14690,16 +14686,16 @@ create_tracepoint_from_upload (struct uploaded_tp *utp)
 	 user.  */
       warning (_("Uploaded tracepoint %d has no "
 		 "source location, using raw address"),
-	       utp->number);
-      xsnprintf (small_buf, sizeof (small_buf), "*%s", hex_string (utp->addr));
+	       utp.number);
+      xsnprintf (small_buf, sizeof (small_buf), "*%s", hex_string (utp.addr));
       addr_str = small_buf;
     }
 
   /* There's not much we can do with a sequence of bytecodes.  */
-  if (utp->cond && !utp->cond_string)
+  if (utp.cond != nullptr && utp.cond_string == nullptr)
     warning (_("Uploaded tracepoint %d condition "
 	       "has no source form, ignoring it"),
-	     utp->number);
+	     utp.number);
 
   location_spec_up locspec = string_to_location_spec (&addr_str,
 						      current_language);
@@ -14711,16 +14707,16 @@ create_tracepoint_from_upload (struct uploaded_tp *utp)
 
   if (!create_breakpoint (get_current_arch (),
 			  locspec.get (),
-			  utp->cond_string.get (), -1, -1, addr_str,
+			  utp.cond_string.get (), -1, -1, addr_str,
 			  false /* force_condition */,
 			  0 /* parse cond/thread */,
 			  0 /* tempflag */,
-			  utp->type /* type_wanted */,
+			  utp.type /* type_wanted */,
 			  0 /* Ignore count */,
 			  pending_break_support,
 			  &code_breakpoint_ops,
 			  0 /* from_tty */,
-			  utp->enabled /* enabled */,
+			  utp.enabled /* enabled */,
 			  0 /* internal */,
 			  CREATE_BREAKPOINT_FLAGS_INSERTED))
     return NULL;
@@ -14729,9 +14725,9 @@ create_tracepoint_from_upload (struct uploaded_tp *utp)
   tp = get_tracepoint (tracepoint_count);
   gdb_assert (tp != NULL);
 
-  if (utp->pass > 0)
+  if (utp.pass > 0)
     {
-      xsnprintf (small_buf, sizeof (small_buf), "%d %d", utp->pass,
+      xsnprintf (small_buf, sizeof (small_buf), "%d %d", utp.pass,
 		 tp->number);
 
       trace_pass_command (small_buf, 0);
@@ -14741,26 +14737,26 @@ create_tracepoint_from_upload (struct uploaded_tp *utp)
      special-purpose "reader" function and call the usual command line
      reader, then pass the result to the breakpoint command-setting
      function.  */
-  if (!utp->cmd_strings.empty ())
+  if (!utp.cmd_strings.empty ())
     {
       counted_command_line cmd_list;
 
-      this_utp = utp;
+      this_utp = &utp;
       next_cmd = 0;
 
       cmd_list = read_command_lines_1 (read_uploaded_action, 1, NULL);
 
       breakpoint_set_commands (tp, std::move (cmd_list));
     }
-  else if (!utp->actions.empty ()
-	   || !utp->step_actions.empty ())
+  else if (!utp.actions.empty ()
+	   || !utp.step_actions.empty ())
     warning (_("Uploaded tracepoint %d actions "
 	       "have no source form, ignoring them"),
-	     utp->number);
+	     utp.number);
 
   /* Copy any status information that might be available.  */
-  tp->hit_count = utp->hit_count;
-  tp->traceframe_usage = utp->traceframe_usage;
+  tp->hit_count = utp.hit_count;
+  tp->traceframe_usage = utp.traceframe_usage;
 
   return tp;
 }

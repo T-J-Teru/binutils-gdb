@@ -35,6 +35,7 @@ public:
   using reverse_iterator = typename base::reverse_iterator;
   using const_iterator = typename base::const_iterator;
   using unique_pointer = std::unique_ptr<T>;
+  using size_type = typename base::size_type;
 
   using base::iterator_to;
   using base::front;
@@ -48,6 +49,7 @@ public:
   using base::crbegin;
   using base::rend;
   using base::crend;
+  using base::size;
 
   owning_intrusive_list () noexcept = default;
 

@@ -1188,9 +1188,9 @@ public:
 
   int save_trace_data (const char *filename) override;
 
-  int upload_tracepoints (struct uploaded_tp **utpp) override;
+  uploaded_tp_list upload_tracepoints () override;
 
-  int upload_trace_state_variables (struct uploaded_tsv **utsvp) override;
+  uploaded_tsv_list upload_trace_state_variables () override;
 
   LONGEST get_raw_trace_data (gdb_byte *buf, ULONGEST offset, LONGEST len) override;
 
@@ -5591,16 +5591,8 @@ remote_target::start_remote_1 (int from_tty, int extended_p)
      TSVs, even if the target is not running.  */
   if (get_trace_status (current_trace_status ()) != -1)
     {
-      struct uploaded_tsv *uploaded_tsvs = NULL;
-
-      /* Ensure UPLOADED_TSVS is freed if upload_trace_state_variables
-	 throws.  The call to merge_uploaded_trace_state_variables also
-	 frees this list, but it then sets UPLOADED_TSVS back to nullptr, so
-	 calling this a second time is harmless.  */
-      SCOPE_EXIT { free_uploaded_tsvs (&uploaded_tsvs); };
-
-      upload_trace_state_variables (&uploaded_tsvs);
-      merge_uploaded_trace_state_variables (&uploaded_tsvs);
+      uploaded_tsv_list tsvs = upload_trace_state_variables ();
+      merge_uploaded_trace_state_variables (tsvs);
     }
 
   /* Check whether the target is running now.  */
@@ -5767,20 +5759,11 @@ remote_target::start_remote_1 (int from_tty, int extended_p)
      previously; find out where things are at.  */
   if (get_trace_status (current_trace_status ()) != -1)
     {
-      struct uploaded_tp *uploaded_tps = NULL;
-
-      /* Ensure UPLOADED_TPS is freed if upload_tracepoints throws.  The
-	 call to merge_uploaded_tracepoints also frees this list, but it
-	 then sets UPLOADED_TPS back to nullptr, so calling this a second
-	 time is harmless.  */
-      SCOPE_EXIT { free_uploaded_tps (&uploaded_tps); };
-
       if (current_trace_status ()->running)
 	gdb_printf (_("Trace is already running on the target.\n"));
 
-      upload_tracepoints (&uploaded_tps);
-
-      merge_uploaded_tracepoints (&uploaded_tps);
+      uploaded_tp_list tps = upload_tracepoints ();
+      merge_uploaded_tracepoints (tps);
     }
 
   /* Possibly the target has been engaged in a btrace record started
@@ -16207,46 +16190,46 @@ remote_new_objfile (struct objfile &objfile)
    tracepoints yet, we don't want to mess up the user's existing
    collection.  */
 
-int
-remote_target::upload_tracepoints (struct uploaded_tp **utpp)
+uploaded_tp_list
+remote_target::upload_tracepoints ()
 {
   struct remote_state *rs = get_remote_state ();
-  char *p;
+  uploaded_tp_list tracepoints;
 
   /* Ask for a first packet of tracepoint definition.  */
   putpkt ("qTfP");
   getpkt (&rs->buf);
-  p = rs->buf.data ();
+  char *p = rs->buf.data ();
   while (*p && *p != 'l')
     {
-      parse_tracepoint_definition (p, utpp);
+      parse_tracepoint_definition (p, tracepoints);
       /* Ask for another packet of tracepoint definition.  */
       putpkt ("qTsP");
       getpkt (&rs->buf);
       p = rs->buf.data ();
     }
-  return 0;
+  return tracepoints;
 }
 
-int
-remote_target::upload_trace_state_variables (struct uploaded_tsv **utsvp)
+uploaded_tsv_list
+remote_target::upload_trace_state_variables ()
 {
   struct remote_state *rs = get_remote_state ();
-  char *p;
+  uploaded_tsv_list tsvs;
 
   /* Ask for a first packet of variable definition.  */
   putpkt ("qTfV");
   getpkt (&rs->buf);
-  p = rs->buf.data ();
+  char *p = rs->buf.data ();
   while (*p && *p != 'l')
     {
-      parse_tsv_definition (p, utsvp);
+      parse_tsv_definition (p, tsvs);
       /* Ask for another packet of variable definition.  */
       putpkt ("qTsV");
       getpkt (&rs->buf);
       p = rs->buf.data ();
     }
-  return 0;
+  return tsvs;
 }
 
 /* The "set/show range-stepping" show hook.  */
