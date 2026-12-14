@@ -94,6 +94,21 @@ proc append_environment_default { env_var var_id val } {
     append_environment_1 $env_var $var_id $val 1
 }
 
+# If the user has ASAN leak detection turned off when the testsuite starts
+# then we don't want to force this back on.  Look through the ASAN_OPTIONS
+# checking for 'detect_leaks=0' or 'detect_leaks=false' indicating this
+# feature is off.
+set asan_initially_disabled false
+if {[info exists env(ASAN_OPTIONS)]} {
+    foreach part [split $env(ASAN_OPTIONS) ":"] {
+	if { $part eq "detect_leaks=0" \
+		 || $part eq "detect_leaks=no" \
+		 || $part eq "detect_leaks=false" } {
+	    set asan_initially_disabled true
+	}
+    }
+}
+
 append_environment_default TSAN_OPTIONS suppressions \
     $srcdir/../tsan-suppressions.txt
 
@@ -108,9 +123,9 @@ append_environment_default TSAN_OPTIONS history_size 7
 # If GDB is built with ASAN (and because there are leaks), it will output a
 # leak report when exiting as well as exit with a non-zero (failure) status.
 # This can affect tests that are sensitive to what GDB prints on stderr or its
-# exit status.  Add `detect_leaks=0` to the ASAN_OPTIONS environment variable
-# (which will affect any spawned sub-process) to avoid this.
-append_environment_default ASAN_OPTIONS detect_leaks 0
+# exit status.  Add `detect_leaks=false` to the ASAN_OPTIONS environment
+# variable (which will affect any spawned sub-process) to avoid this.
+append_environment_default ASAN_OPTIONS detect_leaks false
 
 # List of procs to run in gdb_finish.
 set gdb_finish_hooks [list]
@@ -2686,6 +2701,34 @@ proc gdb_file_cmd { arg {kill_flag 1} } {
     }
 }
 
+# Run BODY with ASAN leak detection turned on.  The assumption is that BODY
+# will be starting a sub-process, e.g. `gdb` or `gdbserver`, in which case
+# DEST is where the process will run; GDB usually runs on 'host' while
+# gdbserver usually runs on 'target'.  The ASAN leak detection will not be
+# turned on if DEST is remote.
+#
+# COMPONENT is just a string that is used to create a filename into which
+# the ASAN results will be written.
+#
+# If the global ASAN_INITIALLY_DISABLED is true then ASAN will not be
+# switched back on.  This indicates that the developer has ASAN logging
+# turned off in their environment before running the testsuite, we don't
+# want to force leak detection back on in this case.
+
+proc with_asan_leak_logging { component dest body } {
+    save_vars { ::env(ASAN_OPTIONS) } {
+	if { ![is_remote $dest] && !$::asan_initially_disabled } {
+	    set leak_log [standard_output_file_with_gdb_instance \
+			      "asan-leaks.${component}"]
+	    append_environment ASAN_OPTIONS detect_leaks true
+	    append_environment ASAN_OPTIONS log_path $leak_log
+	    append_environment ASAN_OPTIONS exitcode 0
+	}
+
+	transparent_uplevel $body
+    }
+}
+
 # The expect "spawn" function puts the tty name into the spawn_out
 # array; but DejaGnu doesn't export this globally.  So, we have to
 # wrap spawn with our own function and poke in the built-in spawn
@@ -2765,8 +2808,11 @@ proc default_gdb_spawn { } {
 	}
     }
 
-    # Put GDBFLAGS last so that tests can put "--args ..." in it.
-    set res [remote_spawn host "$GDB $INTERNAL_GDBFLAGS [host_info gdb_opts] $GDBFLAGS"]
+    with_asan_leak_logging "gdb" host {
+	# Put GDBFLAGS last so that tests can put "--args ..." in it.
+	set res [remote_spawn host "$GDB $INTERNAL_GDBFLAGS [host_info gdb_opts] $GDBFLAGS"]
+    }
+
     if { $res < 0 || $res == "" } {
 	perror "Spawning $GDB failed."
 	return 1

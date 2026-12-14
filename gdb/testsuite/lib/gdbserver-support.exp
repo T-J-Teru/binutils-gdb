@@ -416,8 +416,10 @@ proc gdbserver_start { options arguments } {
 
 	gdbserver_write_cmd_file $gdbserver_command
 
-	global server_spawn_id
-	set server_spawn_id [remote_spawn target $gdbserver_command]
+	with_asan_leak_logging "gdbserver" target {
+	    global server_spawn_id
+	    set server_spawn_id [remote_spawn target $gdbserver_command]
+	}
 
 	# GDBserver doesn't do inferior I/O through GDB.  But we can
 	# talk to the program using GDBserver's tty instead.
