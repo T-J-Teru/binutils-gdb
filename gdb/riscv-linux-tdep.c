@@ -31,6 +31,7 @@
 #include "linux-record.h"
 #include "riscv-linux-tdep.h"
 #include "inferior.h"
+#include "gdbsupport/selftest.h"
 
 extern unsigned int record_debug;
 
@@ -74,6 +75,16 @@ static const struct regset riscv_linux_fregset =
   riscv_linux_fregmap, riscv_supply_regset, regcache_collect_regset
 };
 
+/* Return the size of the FP register regset for FP registers of FLEN
+   bytes: 32 registers followed by FCSR, which the kernel pads to 8
+   bytes.  */
+
+static constexpr int
+riscv_linux_fregset_size (int flen)
+{
+  return 32 * flen + 8;
+}
+
 /* Define hook for core file support.  */
 
 static void
@@ -84,9 +95,8 @@ riscv_linux_iterate_over_regset_sections (struct gdbarch *gdbarch,
 {
   cb (".reg", (32 * riscv_isa_xlen (gdbarch)), (32 * riscv_isa_xlen (gdbarch)),
       &riscv_linux_gregset, NULL, cb_data);
-  /* The kernel is adding 8 bytes for FCSR.  */
-  cb (".reg2", (32 * riscv_isa_flen (gdbarch)) + 8,
-      (32 * riscv_isa_flen (gdbarch)) + 8,
+  cb (".reg2", riscv_linux_fregset_size (riscv_isa_flen (gdbarch)),
+      riscv_linux_fregset_size (riscv_isa_flen (gdbarch)),
       &riscv_linux_fregset, NULL, cb_data);
 }
 
@@ -523,6 +533,52 @@ riscv_linux_get_syscall_number (struct gdbarch *gdbarch, thread_info *thread)
   return ret;
 }
 
+/* Return the FLEN implied by SIZE, the size of an NT_FPREGSET note, or 0
+   if SIZE matches no known layout.  This inverts
+   riscv_linux_fregset_size.  */
+
+static int
+riscv_linux_flen_from_fpregset_size (bfd_size_type size)
+{
+  for (int flen : { riscv_flen_d, riscv_flen_f })
+    if (size == riscv_linux_fregset_size (flen))
+      return flen;
+
+  return 0;
+}
+
+/* Implement the "core_read_description" gdbarch method.
+
+   A core dumped by the Linux kernel has no float ABI in its e_flags, so
+   if ABFD has an NT_FPREGSET note (the ".reg2" pseudo-section), recover
+   the FLEN from its size.  A core with an NT_GDB_TDESC note never gets
+   here; the core target uses that note directly.  */
+
+static const struct target_desc *
+riscv_linux_core_read_description (struct gdbarch *gdbarch,
+				   struct target_ops *target, bfd *abfd)
+{
+  auto features = riscv_features_from_bfd (abfd);
+
+  asection *fpregs = bfd_get_section_by_name (abfd, ".reg2");
+  if (features.flen == 0 && fpregs != nullptr)
+    {
+      bfd_size_type size = bfd_section_size (fpregs);
+      features.flen = riscv_linux_flen_from_fpregset_size (size);
+      if (features.flen == 0)
+	warning (_("unrecognized .reg2 note size %s in core file; "
+		   "FLEN left unknown"),
+		 pulongest (size));
+    }
+
+  /* Nothing was learnt beyond the ELF header.  Let GDB fall back to its
+     default description, which also takes the executable into account.  */
+  if (features.flen == 0)
+    return nullptr;
+
+  return riscv_lookup_target_description (features);
+}
+
 /* Initialize RISC-V Linux ABI info.  */
 
 static void
@@ -555,6 +611,9 @@ riscv_linux_init_abi (struct gdbarch_info info, struct gdbarch *gdbarch)
   set_gdbarch_iterate_over_regset_sections
     (gdbarch, riscv_linux_iterate_over_regset_sections);
 
+  set_gdbarch_core_read_description (gdbarch,
+				     riscv_linux_core_read_description);
+
   tramp_frame_prepend_unwinder (gdbarch, &riscv_linux_sigframe);
 
   tdep->syscall_next_pc = riscv_linux_syscall_next_pc;
@@ -567,10 +626,38 @@ riscv_linux_init_abi (struct gdbarch_info info, struct gdbarch *gdbarch)
   set_gdbarch_get_syscall_number (gdbarch, riscv_linux_get_syscall_number);
 }
 
+#if GDB_SELF_TEST
+namespace selftests
+{
+
+/* Check that an NT_FPREGSET note size maps to the right FLEN.  */
+
+static void
+riscv_linux_flen_from_fpregset_size_test ()
+{
+  for (int flen : { riscv_flen_d, riscv_flen_f })
+    SELF_CHECK (riscv_linux_flen_from_fpregset_size
+		  (riscv_linux_fregset_size (flen)) == flen);
+
+  /* Anything else leaves the FLEN unknown.  */
+  SELF_CHECK (riscv_linux_flen_from_fpregset_size (0) == 0);
+  SELF_CHECK (riscv_linux_flen_from_fpregset_size (32 * 8) == 0);
+  SELF_CHECK (riscv_linux_flen_from_fpregset_size (32 * 16 + 8) == 0);
+}
+
+} /* namespace selftests */
+#endif /* GDB_SELF_TEST */
+
 /* Initialize RISC-V Linux target support.  */
 
 INIT_GDB_FILE (riscv_linux_tdep)
 {
   gdbarch_register_osabi (bfd_arch_riscv, 0, GDB_OSABI_LINUX,
 			  riscv_linux_init_abi);
+
+#if GDB_SELF_TEST
+  selftests::register_test
+    ("riscv-linux-flen-from-fpregset-size",
+     selftests::riscv_linux_flen_from_fpregset_size_test);
+#endif
 }
